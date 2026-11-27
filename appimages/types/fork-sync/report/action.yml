@@ -19,4 +19,6 @@ runs:
       env:
         FAILURES: ${{ inputs.failures }}
         APPIMAGE_FORK_SYNC_ISSUES: ${{ inputs.issues }}
+        # A composite action does not inherit the job's token; the issue calls need it explicitly.
+        GH_TOKEN: ${{ github.token }}
       run: bash "${{ github.action_path }}/report.sh"
