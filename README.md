@@ -284,7 +284,8 @@ One-time setup for an app:
 
 1. Fork upstream (e.g. `kirjorjos/PrismLauncher`), copy `appimages/config/prismlauncher.json` to
    `.github/appimage-fork-sync.json` on the default branch, commit, and put the custom commits on
-   `develop` (and release branches as needed).
+   `develop` (and release branches as needed). Enable issues on the fork — a new fork has them off,
+   and they are the only channel a failed replay reports through.
 2. Add the fork to `consumers.jsonl` with `"product":"appimages","types":["fork-sync"]` only once
    the repository exists — the sync writes to every registered repo, so a registry entry for a fork
    that is not there yet fails the run. The type ships the workflow template; no `type-*.yml` in
@@ -292,6 +293,9 @@ One-time setup for an app:
 3. The first run only mirrors branches and backfills tags and records state; it builds nothing. A
    build is queued when a tag appears whose commit was replayed in that run, and prerelease tags are
    mirrored without a build.
+4. Leave the appimage-updater entry pointing at upstream until the fork has published its first
+   custom release. The updater reads releases, so switching it earlier means pointing it at a
+   repository with none.
 
 A conflict is handed back as an issue in the fork; resolving it locally and pushing is enough, and
 the next clean run closes the issue. Builds reuse upstream's own composite actions
