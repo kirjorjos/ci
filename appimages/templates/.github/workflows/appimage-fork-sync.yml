@@ -1,0 +1,223 @@
+name: AppImage fork sync
+
+# Keeps this fork mirrored to its upstream and builds a custom Linux AppImage when upstream
+# releases. Everything app-specific lives in .github/appimage-fork-sync.json, which is written by
+# hand in the fork and never synced. See kirjorjos/ci, product appimages.
+#
+# Local time is 08:00 (EST) — the cron is UTC, so it shifts an hour with daylight saving.
+
+on:
+  schedule:
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: appimage-fork-sync
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror upstream
+    runs-on: ubuntu-latest
+    outputs:
+      candidates: ${{ steps.mirror.outputs.candidates }}
+      failures: ${{ steps.mirror.outputs.failures }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Mirror branches, replay commits, mirror tags
+        id: mirror
+        uses: kirjorjos/ci/appimages/types/fork-sync/mirror@appimages/v1
+        with:
+          config: .github/appimage-fork-sync.json
+
+  merge-up:
+    name: Merge custom changes into release branches
+    needs: mirror
+    runs-on: ubuntu-latest
+    outputs:
+      failures: ${{ steps.merge.outputs.failures }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Merge development into release branches
+        id: merge
+        uses: kirjorjos/ci/appimages/types/fork-sync/merge-up@appimages/v1
+        with:
+          config: .github/appimage-fork-sync.json
+
+  build:
+    name: Build ${{ matrix.tag }}
+    needs: [mirror, merge-up]
+    if: needs.mirror.outputs.candidates != '[]' && needs.mirror.outputs.candidates != ''
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.mirror.outputs.candidates) }}
+    env:
+      BUILD_PLATFORM: official
+      BUILD_TYPE: Release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ matrix.tag }}
+          fetch-depth: 0
+          submodules: recursive
+
+      # Reads the one config file so the workflow itself carries no app-specific value except the
+      # paths of upstream's own composite actions, which this build deliberately reuses.
+      - name: Read app config
+        id: config
+        run: |
+          set -euo pipefail
+          cfg=.github/appimage-fork-sync.json
+          [[ -f $cfg ]] || { echo "::error::$cfg is missing at ${{ matrix.tag }}"; exit 1; }
+          {
+            echo "asset=$(jq -r .asset "$cfg")"
+            echo "qt_version=$(jq -r '.build.qt_version' "$cfg")"
+            echo "artifact_name=$(jq -r '.build.artifact_name // "Linux"' "$cfg")"
+            echo "cmake_preset=$(jq -r '.build.cmake_preset // "ci"' "$cfg")"
+            echo "artifact_glob=$(jq -r '.build.artifact_glob' "$cfg")"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-dependencies
+        with:
+          build-type: Release
+          artifact-name: ${{ steps.config.outputs.artifact_name }}
+          qt-version: ${{ steps.config.outputs.qt_version }}
+
+      - name: Configure
+        run: cmake --preset "${{ steps.config.outputs.cmake_preset }}" -D VCPKG_HOST_TRIPLET="$VCPKG_TRIPLET" -D VCPKG_TARGET_TRIPLET="$VCPKG_TRIPLET"
+
+      - name: Build
+        run: cmake --build --preset "${{ steps.config.outputs.cmake_preset }}" --config Release
+
+      - name: Test
+        run: ctest --preset "${{ steps.config.outputs.cmake_preset }}" --build-config Release
+
+      - name: Short version
+        id: short
+        run: echo "version=$(git rev-parse --short HEAD)" >>"$GITHUB_OUTPUT"
+
+      - name: Package AppImage
+        uses: ./.github/actions/package/linux
+        with:
+          version: ${{ steps.short.outputs.version }}
+          build-type: Release
+          artifact-name: ${{ steps.config.outputs.artifact_name }}
+          qt-version: ${{ steps.config.outputs.qt_version }}
+
+      # `package/linux` only uses the upstream asset name when the workflow itself runs on a tag,
+      # which this one deliberately does not (a tag push here would trigger upstream's own release
+      # workflow). Rename to the name the updater expects.
+      - name: Rename to the release asset name
+        id: asset
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(${{ steps.config.outputs.artifact_glob }})
+          (( ${#files[@]} == 1 )) || { echo "::error::expected one AppImage, found ${#files[@]}"; ls -l; exit 1; }
+          mv "${files[0]}" "${{ steps.config.outputs.asset }}"
+          zsync=("${files[0]}.zsync")
+          if (( ${#zsync[@]} == 1 )) && [[ -f ${zsync[0]} ]]; then
+            mv "${zsync[0]}" "${{ steps.config.outputs.asset }}.zsync"
+          fi
+          ls -l "${{ steps.config.outputs.asset }}"*
+
+      - name: Launch check
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+          args=$(jq -r '(.build.launch_args // ["--version"]) | join(" ")' .github/appimage-fork-sync.json)
+          timeout 180 xvfb-run -a "./${{ steps.config.outputs.asset }}" $args
+
+      - name: Keep the AppImage for the release job
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage-${{ matrix.tag }}
+          path: ${{ steps.config.outputs.asset }}*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish releases
+    needs: [mirror, build]
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: appimage-*
+          path: dist
+
+      - name: Create or update the releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for dir in dist/appimage-*; do
+            tag=${dir#dist/appimage-}
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release upload "$tag" "$dir"/* --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+              action="updated"
+            else
+              # Published on purpose: appimage-updater ignores drafts.
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+                --title "$tag (custom build)" \
+                --notes "Custom build of upstream $tag, produced by the nightly fork sync." \
+                "$dir"/*
+              action="published"
+            fi
+            echo "- $tag: release $action" >>"$GITHUB_STEP_SUMMARY"
+          done
+
+  report:
+    name: Report
+    needs: [mirror, merge-up, build, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Combine failures
+        id: combine
+        env:
+          MIRROR: ${{ needs.mirror.outputs.failures }}
+          MERGE: ${{ needs.merge-up.outputs.failures }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          failures=$(jq -s 'add // []' <<<"${MIRROR:-[]} ${MERGE:-[]}")
+          if [[ ${BUILD_RESULT:-skipped} == failure ]]; then
+            failures=$(jq -c --arg r "the AppImage build or its launch check failed (see the run)" \
+              '. + [{branch: "build", reason: $r}]' <<<"$failures")
+          fi
+          if [[ ${PUBLISH_RESULT:-skipped} == failure ]]; then
+            failures=$(jq -c --arg r "the release could not be published (see the run)" \
+              '. + [{branch: "publish", reason: $r}]' <<<"$failures")
+          fi
+          echo "failures=$(jq -c . <<<"$failures")" >>"$GITHUB_OUTPUT"
+
+      - name: Open or update the issue
+        uses: kirjorjos/ci/appimages/types/fork-sync/report@appimages/v1
+        with:
+          failures: ${{ steps.combine.outputs.failures }}

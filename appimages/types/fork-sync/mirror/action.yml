@@ -1,0 +1,26 @@
+name: Mirror upstream
+description: >-
+  Mirrors every branch and tag of the configured upstream repository into this fork, replaying
+  upstream's new commits on top of the fork's own commits. Emits the tags that need a build and any
+  failures, never pushing a partially replayed branch.
+inputs:
+  config:
+    description: Path to this app's fork-sync configuration
+    required: false
+    default: .github/appimage-fork-sync.json
+outputs:
+  candidates:
+    description: JSON array of {tag, sha} to build
+    value: ${{ steps.mirror.outputs.candidates }}
+  failures:
+    description: JSON array of {branch, reason}
+    value: ${{ steps.mirror.outputs.failures }}
+runs:
+  using: composite
+  steps:
+    - name: Mirror and replay
+      id: mirror
+      shell: bash
+      env:
+        APPIMAGE_FORK_SYNC_CONFIG: ${{ inputs.config }}
+      run: bash "${{ github.action_path }}/mirror.sh"

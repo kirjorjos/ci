@@ -1,2 +1,3 @@
 {"repo":"kirjorjos/Minecheck","product":"minecraft-mods","types":["screenshots","lifecycle","scripts","issues","rules","matrix"],"release":["gh"]}
 {"repo":"kirjorjos/RegistryExtractor","product":"minecraft-mods","types":["issues","rules","build","lifecycle"],"release":["gh"]}
+{"repo":"kirjorjos/PrismLauncher","product":"appimages","types":["fork-sync"]}

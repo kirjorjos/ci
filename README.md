@@ -253,3 +253,52 @@ rules are exercised without a ruleset to break.
    `contains(fromJSON(needs.resolve.outputs.types), '<type>')` — `jobs.<id>.uses` cannot be built from
    a matrix, so the type list is enumerated once, there.
 4. List it in the relevant `consumers.jsonl` entries.
+
+## AppImage forks (`appimages/`)
+
+A second product type, for public forks of an upstream AppImage project that carry custom source
+commits. It is not a pull-request check: the workflow runs on a schedule inside the fork.
+
+How the replay works, and why: a custom commit that never moves can only conflict with an upstream
+commit that touches it. Upstream's new commits are therefore replayed **on top of** the fork's own
+commits (not the fork rebased on upstream). Each replay first cherry-picks the commit, then falls
+back to placing its diff positionally (`-U0`), and refuses when the removed lines occur more than
+once in the file — the same ladder `git fixlast` uses. Replayed commits keep upstream's author,
+committer, dates and message and get new hashes; the custom commit keeps its hash. Branches are
+force-pushed with `--force-with-lease`, and a branch that cannot be replayed is left at its last
+good tip.
+
+| Piece | What it does |
+|---|---|
+| `templates/.github/workflows/appimage-fork-sync.yml` | the synced workflow: mirror, merge-up, build, publish, report |
+| `types/fork-sync/mirror` | replays upstream onto every mirrored branch, mirrors tags, records state |
+| `types/fork-sync/merge-up` | when upstream merges develop into a release branch, merges the fork's develop there too |
+| `types/fork-sync/report` | one `upstream-sync` issue per fork, updated per failure and closed on recovery |
+| `config/<app>.json` | the per-app settings to copy into the fork as `.github/appimage-fork-sync.json` |
+
+State is `.github/upstream-sync.json` on the fork's default branch: the last upstream commit
+consumed per branch, a commit map for release branches (so tags can point at the replayed
+equivalent) and the tags already mirrored. It is committed by the job; branches stay clean.
+
+One-time setup for an app:
+
+1. Fork upstream (e.g. `kirjorjos/PrismLauncher`), copy `appimages/config/prismlauncher.json` to
+   `.github/appimage-fork-sync.json` on the default branch, commit, and put the custom commits on
+   `develop` (and release branches as needed).
+2. Add the fork to `consumers.jsonl` with `"product":"appimages","types":["fork-sync"]` only once
+   the repository exists — the sync writes to every registered repo, so a registry entry for a fork
+   that is not there yet fails the run. The type ships the workflow template; no `type-*.yml` in
+   this repository is involved (there is no pull-request check of that name).
+3. The first run only mirrors branches and backfills tags and records state; it builds nothing. A
+   build is queued when a tag appears whose commit was replayed in that run, and prerelease tags are
+   mirrored without a build.
+
+A conflict is handed back as an issue in the fork; resolving it locally and pushing is enough, and
+the next clean run closes the issue. Builds reuse upstream's own composite actions
+(`.github/actions/setup-dependencies`, `.github/actions/package/linux`) at the tagged commit, so the
+workflow carries only their paths and the inputs from the config file. The release is published on
+purpose — `appimage-updater` ignores drafts.
+
+Limits worth remembering: only Linux is built, so a Windows- or macOS-only break is invisible here;
+the workflow assumes the upstream project packages with those composite actions; and a test tag is
+never rebuilt, so a custom change ships with the next upstream release.

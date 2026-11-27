@@ -19,17 +19,22 @@ root=$(dirname "$here")
 source "$here/../scripts/template-set.sh"
 
 registry="$root/consumers.jsonl"
-templates="$root/minecraft-mods/templates"
-table_file="$root/minecraft-mods/templates.jsonl"
 expected="$here/template-sets.tsv"
 update=0
 [[ "${1:-}" == --update ]] && update=1
 
 failed=0
 
-table=$(jq -s 'map({key: .path, value: .types}) | from_entries' "$table_file") || {
-  echo "::error::$table_file is not a list of {path, types} objects"
-  exit 1
+# One table per product, so an entry is compared against the templates it would actually install.
+declare -A tables=()
+table_of() {
+  local product=$1 file="$root/$1/templates.jsonl"
+  if [[ -z "${tables[$product]:-}" ]]; then
+    tables[$product]=$([[ -f $file ]] \
+      && jq -c -s 'map({key: .path, value: .types}) | from_entries' "$file" \
+      || echo '{}')
+  fi
+  printf '%s' "${tables[$product]}"
 }
 
 computed=$(mktemp)
@@ -40,6 +45,22 @@ while IFS= read -r line; do
   [[ -z "${line//[[:space:]]/}" ]] && continue
   if ! repo=$(jq -er '.repo' <<<"$line"); then
     echo "::error::consumers.jsonl has an entry without a repo"
+    failed=1
+    continue
+  fi
+  if ! product=$(jq -er '.product' <<<"$line"); then
+    echo "::error::$repo: registry line without a string .product"
+    failed=1
+    continue
+  fi
+  templates="$root/$product/templates"
+  if [[ ! -d $templates ]]; then
+    echo "::error::$repo: product '$product' has no templates directory"
+    failed=1
+    continue
+  fi
+  if ! table=$(table_of "$product"); then
+    echo "::error::$product/templates.jsonl is not a list of {path, types} objects"
     failed=1
     continue
   fi

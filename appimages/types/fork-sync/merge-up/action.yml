@@ -1,0 +1,25 @@
+name: Merge custom changes up
+description: >-
+  When upstream has merged its development branch into a release branch, merge this fork's own
+  development branch into that release branch as well, so a tag cut there carries the custom commits.
+inputs:
+  config:
+    description: Path to this app's fork-sync configuration
+    required: false
+    default: .github/appimage-fork-sync.json
+outputs:
+  failures:
+    description: JSON array of {branch, reason}
+    value: ${{ steps.merge.outputs.failures }}
+  merged:
+    description: Number of release branches merged this run
+    value: ${{ steps.merge.outputs.merged }}
+runs:
+  using: composite
+  steps:
+    - name: Merge development into release branches
+      id: merge
+      shell: bash
+      env:
+        APPIMAGE_FORK_SYNC_CONFIG: ${{ inputs.config }}
+      run: bash "${{ github.action_path }}/merge-up.sh"
