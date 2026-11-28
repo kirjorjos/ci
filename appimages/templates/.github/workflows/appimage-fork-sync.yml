@@ -92,6 +92,9 @@ jobs:
             echo "cmake_preset=$(jq -r '.build.cmake_preset // "ci"' "$cfg")"
             echo "artifact_glob=$(jq -r '.build.artifact_glob' "$cfg")"
           } >>"$GITHUB_OUTPUT"
+          # Upstream's `ci` preset expands $penv{ARTIFACT_NAME} into the build's artifact string, and
+          # its own build job sets it to `<artifact-name>-Qt6`; an empty value changes the build.
+          echo "ARTIFACT_NAME=$(jq -r '.build.artifact_name // "Linux"' "$cfg")-Qt6" >>"$GITHUB_ENV"
 
       - name: Setup dependencies
         uses: ./.github/actions/setup-dependencies
