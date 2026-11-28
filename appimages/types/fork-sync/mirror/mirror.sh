@@ -436,7 +436,12 @@ new_state=$(
     '{upstream: $upstream, branches: $branches, tags: $tags, seen_tags: $seen}'
 )
 
-if [[ $(jq -S -c . <<<"$new_state") != $(jq -S -c . <<<"$old_state") ]]; then
+# The default branch's recorded tip is the tip this run started from, and committing the state moves
+# it past that, so leaving it in the comparison would make every run see a change and commit again
+# forever. It is descriptive only (nothing reads it back); compare without it.
+state_signature() { jq -S -c --arg b "$default_branch" 'del(.branches[$b].fork_sha)' <<<"$1"; }
+
+if [[ $(state_signature "$new_state") != $(state_signature "$old_state") ]]; then
   git fetch --quiet origin "refs/heads/${default_branch}:refs/remotes/origin/${default_branch}"
   git checkout -q -B "$default_branch" "refs/remotes/origin/${default_branch}"
   mkdir -p "$(dirname "$state_path")"
