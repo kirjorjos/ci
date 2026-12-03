@@ -37,7 +37,7 @@ is overwritten on each sync, so a consumer's copy is never the place to make a c
 | `pr-validation.yml` | a pull request's matrix: wait for the shared rules verdict, take this version line's slot, run the shared `matrix` type on the head, hand the slot back, and report the `Merge gate` check a ruleset requires. In the stonecutter product the matrix runs the nodes of the versions the pull request's issue names, and a `*/main` promotion runs the whole tree instead of skipping |
 | `pr-screenshot-comment.yml` | the mismatch table and its required check, once a validation run finishes |
 | `post-merge-screenshot-sync.yml` | the post-merge chore: write the merged run's captures into `tests/baselines/` and comment the source issue |
-| `release.yml` | the release loop: bump, promote, tag, build, stage and publish one line at a time |
+| `release.yml` | the release loop: in the stonecutter product it bumps `minecheck.version` in `gradle.properties`, opens the `development` -> `main` promotion, waits for the promotion's full-tree suite, merges, tags `v<version>`, builds every node and publishes exactly the staged set (checked against `versions.json` x the metadata's name format); the version-branches copy of the row still releases one `<version>` line at a time |
 
 Nothing under a consumer's `.github/workflows/` is hand-written any more, and a file edited there is
 overwritten on the next sync. What used to differ between version lines is now either metadata (the
@@ -299,6 +299,11 @@ branch-per-loader capture, and there is nothing for it to capture in a tree, so 
 type and nothing dispatches. `node-suites` is the other half: a deliberate sweep across every node,
 on a pull request only while it carries the `node-suites` label, because a full tree is a release gate
 rather than something each push pays for.
+
+The release follows the same single line: one dispatch releases every node at one version, and the
+staged jars are checked against `versions.json` before anything is tagged, so a partial build cannot
+be published. `main` only ever receives the release job's promotion PR, and that promotion has to
+pass the whole-tree suite before the release job merges it.
 
 Two things keep that from being the only picture. A pull request's matrix runs the nodes of the
 Minecraft versions its issue names - the issue form's *Affected Minecraft versions* field, or `all`

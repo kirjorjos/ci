@@ -11,7 +11,7 @@
 # The script under test is extracted from release.yml rather than copied, because a test of a copy
 # keeps passing after the workflow changes. Nothing here touches GitHub: `gh` and `git` are stubs
 # that answer only the calls the step makes, pull request creation fails on purpose, and the
-# assertion is that the stub's build.gradle.kts holds the version the step found.
+# assertion is that the stub's gradle.properties holds the version the step found.
 #
 #   bash <product>/tests/release-rollback.sh
 set -uo pipefail
@@ -53,13 +53,8 @@ python3 -m py_compile "$prepare" || {
 }
 
 # The branch the step finds, and a changelog with pending notes: enough to plan a release.
-cat > "$state/build.gradle.kts" <<'EOF'
-plugins {
-    id("java")
-}
-
-group = "net.example"
-version = "0.0.5"
+cat > "$state/gradle.properties" <<'EOF'
+minecheck.version=0.0.5
 EOF
 printf '# Changelog\n\nAdd a thing\n' > "$state/CHANGELOG.md"
 printf '{"release": {"docs": false}}\n' > "$state/metadata.json"
@@ -69,7 +64,7 @@ cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env python3
 """A stand-in for `gh` that answers only what release.yml's prepare step asks.
 
-The branch's files live in FAKE_STATE. `build.gradle.kts` is read, written and read back, so the
+The branch's files live in FAKE_STATE. `gradle.properties` is read, written and read back, so the
 version the step leaves behind is what the test asserts on; a write is accepted only when its `sha`
 matches the file, which is the API's own guard against a lost update.
 
@@ -174,7 +169,7 @@ if contents:
         if body.get("sha") != blob_sha(current):
             die(f"{target.name}: sha does not match the file (HTTP 409)")
         target.write_text(text, encoding="utf-8")
-        found = re.search(r'^version[ \t]*=[ \t]*"(.*)"[ \t]*$', text, re.M)
+        found = re.search(r'^minecheck\.version[ \t]*=[ \t]*(\S+)[ \t]*$', text, re.M)
         with writes_log.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({
                 "version": found.group(1) if found else None,
@@ -210,7 +205,7 @@ case "$*" in
   *--exit-code*--heads*) exit 0 ;;
   *for-each-ref*) exit 0 ;;
   log\ --oneline*) echo "abc1234 Add the thing"; exit 0 ;;
-  *ls-remote*) printf 'base-sha\trefs/heads/1.19.2/development\n'; exit 0 ;;
+  *ls-remote*) printf 'base-sha\trefs/heads/development\n'; exit 0 ;;
 esac
 exit 0
 STUB
@@ -218,7 +213,6 @@ chmod +x "$work/bin/gh" "$work/bin/git"
 
 out=$(cd "$work" && env \
   REPO=acme/widget \
-  VERSIONS_RAW=1.19.2 \
   BUMP=patch \
   DRY_RUN=false \
   GH_TOKEN=stub-default-token \
@@ -258,8 +252,8 @@ for write in writes:
             "PR-only rule on the branch"
         )
 
-text = (state / "build.gradle.kts").read_text()
-found = re.search(r'^version[ \t]*=[ \t]*"(.*)"[ \t]*$', text, re.M)
+text = (state / "gradle.properties").read_text()
+found = re.search(r'^minecheck\.version[ \t]*=[ \t]*(\S+)[ \t]*$', text, re.M)
 final = found.group(1) if found else None
 if final != "0.0.5":
     problems.append(f"the branch ends at version {final!r}, not the 0.0.5 the step found")
