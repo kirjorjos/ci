@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Judge the shape and act on it
-        uses: kirjorjos/ci/mc-mods-version-branches/types/rules/check@mc-mods-version-branches/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/rules/check@mc-mods-version-branches/v4
         env:
           GH_TOKEN: ${{ github.token }}
         with:

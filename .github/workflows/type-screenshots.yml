@@ -73,7 +73,7 @@ jobs:
       # every loader's GL stack is in the base image. Declared by the consumer, so this workflow
       # stays loader-agnostic.
       - name: Run the repository's setup steps
-        uses: kirjorjos/ci/mc-mods-version-branches/setup@mc-mods-version-branches/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/setup@mc-mods-version-branches/v4
 
       # The same cold-start cost the lifecycle legs pay, so the same key: one entry per loader per
       # hash of the build files, which is what keeps the three capture legs from sharing one cache.
@@ -92,7 +92,7 @@ jobs:
             ${{ runner.os }}-gradle-deps-${{ matrix.loader }}-
 
       - name: Capture
-        uses: kirjorjos/ci/mc-mods-version-branches/types/screenshots/run@mc-mods-version-branches/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/screenshots/run@mc-mods-version-branches/v4
         with:
           task: ${{ matrix.task }}
           # The gradle run directory is per-module, not at the repository root.
@@ -100,7 +100,7 @@ jobs:
 
       - name: Diff against baselines
         id: diff
-        uses: kirjorjos/ci/mc-mods-version-branches/types/screenshots/diff@mc-mods-version-branches/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/screenshots/diff@mc-mods-version-branches/v4
         with:
           loader: ${{ matrix.loader }}
           captures-dir: src/${{ matrix.loader }}/mod/run/client/screenshots
@@ -116,7 +116,7 @@ jobs:
 
       - name: Report mismatches
         if: steps.diff.outputs.has-mismatches == 'true' && github.event_name == 'pull_request'
-        uses: kirjorjos/ci/mc-mods-version-branches/types/screenshots/comment@mc-mods-version-branches/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/screenshots/comment@mc-mods-version-branches/v4
         with:
           pr-number: ${{ github.event.pull_request.number }}
           list-file: ${{ steps.diff.outputs.list-file }}

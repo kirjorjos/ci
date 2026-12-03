@@ -41,7 +41,7 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 
       - name: Reconcile
-        uses: kirjorjos/ci/mc-mods-version-branches/types/slot/run@mc-mods-version-branches/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/slot/run@mc-mods-version-branches/v4
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         with:
