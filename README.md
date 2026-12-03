@@ -34,7 +34,7 @@ is overwritten on each sync, so a consumer's copy is never the place to make a c
 |---|---|
 | `minecheck-ci.yml` | the entry workflow: calls `dispatch.yml`, which reads this repository's registry and runs the check types listed for that repository |
 | `minecheck-slot.yml` | when the per-version test-slot scheduler runs |
-| `pr-validation.yml` | a pull request's matrix: wait for the shared rules verdict, take this version line's slot, run the shared `matrix` type on the head, hand the slot back, and report the `Merge gate` check a ruleset requires |
+| `pr-validation.yml` | a pull request's matrix: wait for the shared rules verdict, take this version line's slot, run the shared `matrix` type on the head, hand the slot back, and report the `Merge gate` check a ruleset requires. In the stonecutter product the matrix runs the nodes of the versions the pull request's issue names, and a `*/main` promotion runs the whole tree instead of skipping |
 | `pr-screenshot-comment.yml` | the mismatch table and its required check, once a validation run finishes |
 | `post-merge-screenshot-sync.yml` | the post-merge chore: write the merged run's captures into `tests/baselines/` and comment the source issue |
 | `release.yml` | the release loop: bump, promote, tag, build, stage and publish one line at a time |
@@ -297,8 +297,15 @@ file with this product's paths and tag, except that the tree's three screenshot 
 by `node-screenshots` rather than `screenshots`: the `screenshots` type's dispatched job is a
 branch-per-loader capture, and there is nothing for it to capture in a tree, so a tree lists no such
 type and nothing dispatches. `node-suites` is the other half: a deliberate sweep across every node,
-on a pull request only while it carries the `node-suites` label, because sixty jobs is a release gate
+on a pull request only while it carries the `node-suites` label, because a full tree is a release gate
 rather than something each push pays for.
+
+Two things keep that from being the only picture. A pull request's matrix runs the nodes of the
+Minecraft versions its issue names - the issue form's *Affected Minecraft versions* field, or `all`
+for a change that really does touch everything - so a fix to 1.19.2 does not queue the other 36
+versions. And a `*/main` promotion runs every node: it has no rules verdict to wait for (the
+dispatcher resolves no type for a promotion), so `Merge gate` there is the suite alone, and the
+release job waits for that context on the promotion PR before it merges, tags and publishes.
 
 A baseline path is the contract between the four pieces, and it is keyed version then loader -
 `versions/tests/1.19.3/baselines/fabric/world-settled.png`, or `tests/baselines/fabric/...` for the

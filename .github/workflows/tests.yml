@@ -49,5 +49,16 @@ jobs:
             bash "$product/tests/release-rollback.sh"
           done
 
+      # The tree's two scope decisions: which versions a pull request's issue names, and which
+      # nodes those versions have. A bug in either is a matrix that tests too much, or nothing.
+      - name: Read a pull request's versions and turn them into nodes
+        run: |
+          set -euo pipefail
+          bash mc-mods-stonecutter/tests/pr-scope.sh
+          bash mc-mods-stonecutter/tests/matrix-scope.sh
+
+      - name: Wait for the promotion's checks before the release merges
+        run: bash mc-mods-stonecutter/tests/release-promotion.sh
+
       - name: Match every reported check name a ruleset can require
         run: bash .github/tests/ruleset-contexts.sh

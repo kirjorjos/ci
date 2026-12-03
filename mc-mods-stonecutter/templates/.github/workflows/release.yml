@@ -662,6 +662,38 @@ jobs:
               echo "$MC/main was created from development - nothing to merge"
               continue
             fi
+            # The promotion PR runs the whole tree: `pr-validation` starts the node matrix on a
+            # `<mc>/main` target and reports `Merge gate` once every node is green. Merge on that
+            # verdict, not on the branch existing - a release must not publish from a promotion
+            # whose suite never finished, and `gh pr merge` would fail anyway on a required check
+            # that is still pending.
+            deadline=$(( SECONDS + 90 * 60 ))
+            grace=$(( SECONDS + 10 * 60 ))
+            while :; do
+              checks="$(gh pr checks "$PR" --repo "$REPO" --json name,state 2> /dev/null || true)"
+              [[ -n "$checks" ]] || checks='[]'
+              count="$(jq 'length' <<<"$checks")"
+              pending="$(jq '[.[] | select(.state == "PENDING" or .state == "QUEUED" or .state == "IN_PROGRESS")] | length' <<<"$checks")"
+              failed="$(jq -r '[.[] | select(.state == "FAILURE" or .state == "CANCELLED" or .state == "TIMED_OUT" or .state == "ACTION_REQUIRED" or .state == "STARTUP_FAILURE") | .name] | join(", ")' <<<"$checks")"
+              if [[ -n "$failed" ]]; then
+                echo "::error::promotion PR #$PR has failing checks: $failed"
+                exit 1
+              fi
+              if (( count == 0 )); then
+                if (( SECONDS > grace )); then
+                  echo "::error::promotion PR #$PR reported no checks after ten minutes; a release cannot merge a promotion nothing validated"
+                  exit 1
+                fi
+              elif (( pending == 0 )); then
+                break
+              fi
+              if (( SECONDS > deadline )); then
+                echo "::error::promotion PR #$PR still had $pending check(s) running after ninety minutes"
+                exit 1
+              fi
+              sleep 30
+            done
+            echo "promotion PR #$PR: every check is green"
             # A merge commit, not a squash: main keeps development as a parent, so the next
             # promotion shares history with it instead of replaying every file since the last
             # squash as a change on both sides (which left the promotion PR permanently conflicted).

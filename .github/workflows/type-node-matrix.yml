@@ -22,6 +22,13 @@ on:
         required: false
         type: string
         default: ''
+      minecraft_versions:
+        description: >-
+          Comma-separated Minecraft versions to test, e.g. `1.19.2,1.20.1`. Empty means every node in
+          `versions.json` - what a promotion runs, because nothing names a version for it.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -54,12 +61,29 @@ jobs:
             echo "::error::$file is missing; the stonecutter product builds one tree of nodes"
             exit 1
           fi
-          nodes=$(python3 - <<'PY'
+          # A pull request names the Minecraft versions it affects in its issue, and its matrix is
+          # those versions' nodes only: one tree holds every version at once, so running all of them
+          # for a change to one is slow and no better at catching a regression in that one. A
+          # promotion names nothing and gets the whole tree.
+          nodes=$(SELECTED="${{ inputs.minecraft_versions }}" python3 - <<'PY'
           import json
+          import os
+          import sys
+
+          def mc_of(node):
+              return node.rsplit("-", 1)[0]
 
           with open("versions.json") as handle:
               entries = json.load(handle)["versions"]
-          print(" ".join(entry.split(":")[0] for entry in entries if entry.count(":") == 2))
+          nodes = [entry.split(":")[0] for entry in entries if entry.count(":") == 2]
+
+          wanted = [v.strip() for v in os.environ.get("SELECTED", "").split(",") if v.strip()]
+          if wanted:
+              unknown = [v for v in wanted if v not in {mc_of(n) for n in nodes}]
+              if unknown:
+                  sys.exit(f"::error::no node in versions.json for: {', '.join(unknown)}")
+              nodes = [n for n in nodes if mc_of(n) in wanted]
+          print(" ".join(nodes))
           PY
           )
           if [[ -z "${nodes// /}" ]]; then
