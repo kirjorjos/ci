@@ -3,10 +3,19 @@
 Shared check types, actions and GitHub hygiene files for my projects, plus the workflow that keeps
 them in sync.
 
-Product types live in their own folder (`minecraft-mods/` today). A repository opts in by appearing
-in [`consumers.jsonl`](consumers.jsonl); nothing is inherited implicitly, and this repository is
-deliberately **not** named `.github` so that one product type's templates can never leak into
-another's repositories.
+Product types live in their own folder. There are three, and they are the whole repository beside
+`.github/`:
+
+| Folder | The layout it serves |
+|---|---|
+| `mc-mods-version-branches/` | a Minecraft mod repository with one branch per version line (`1.19.2/development`, `1.19.2/main`, ...) |
+| `mc-mods-stonecutter/` | the same mod built as one Stonecutter tree: every version x loader is a node in `versions.json` |
+| `appimages/` | a public fork of an upstream AppImage project that carries custom commits |
+
+A repository opts in by appearing in exactly one product's `consumers.jsonl`; nothing is inherited
+implicitly, so one product type's templates can never leak into another's repositories. Each product
+is self-contained - templates, check types, labels, consumer list, and the sync script and tests that
+apply them - which is what makes adding a fourth one a directory rather than an edit to every other.
 
 Spec: `.notes/shared-ci-repo-spec.md` in the minecheck repo.
 
@@ -16,7 +25,7 @@ Spec: `.notes/shared-ci-repo-spec.md` in the minecheck repo.
 |---|---|---|
 | `<product>/templates/**` | the same relative path | pushed on every commit here |
 | `<product>/labels.jsonl` | labels in the repo | `gh label create --force` during the same sync |
-| `<product>/types/*` | nothing — actions are called by reference | `uses: kirjorjos/ci/<product>/types/<type>/<action>@<product>/v1` |
+| `<product>/types/*` | nothing — actions are called by reference | `uses: kirjorjos/ci/<product>/types/<type>/<action>@<product>/v<n>` |
 
 `<product>/templates/.github/workflows/` is where a consumer's CI actually lives. Every file there
 is overwritten on each sync, so a consumer's copy is never the place to make a change:
@@ -84,19 +93,16 @@ be staged and which names belong to the tag: a line that ships one jar and a lin
 
 ## Registry
 
-`consumers.jsonl`, one object per line:
+Each product's `<product>/consumers.jsonl` lists the repositories that take it, one object per line:
 
 ```jsonl
-{"repo":"kirjorjos/Minecheck","product":"minecraft-mods","types":["screenshots","lifecycle"]}
+{"repo":"kirjorjos/Minecheck","types":["screenshots","lifecycle","release/gh"]}
 ```
 
-- `repo` — `owner/name`.
-- `product` — whose `templates/` and `labels.jsonl` the repository takes.
-- `types` — check types dispatched on its pull requests. May be empty: templates still sync.
-- `release` — release targets, read by the consumer's own release workflow: `gh` today, `cf` and
-  `modrinth` when those are wired. A target the array omits runs nothing, so adding one is a
-  registry change rather than a workflow edit. Absent or empty means the release publishes nowhere,
-  which the workflow refuses at the point it would tag.
+- `repo` — `owner/name`. A repository appears in one product's list only; the folder it is in is the
+  product it takes.
+- `types` — check types for this repository, read by the dispatcher and by the consumer's own
+  workflows. May be empty: templates still sync.
 - `skip` — optional list of template paths this repository does not want, given as the path under
   `templates/` (`.github/workflows/release.yml`). Only the files no type implies have to be named here;
   everything else follows from `types` and [`templates.jsonl`](#which-templates-a-consumer-gets).
@@ -104,6 +110,12 @@ be staged and which names belong to the tag: a line that ships one jar and a lin
   is how a retired workflow leaves `*/main`: that branch takes no ordinary pull request, so the only
   thing that can take a file away from it is a write carrying the app's bypass. Absent is the steady
   state, so a second sync deletes nothing.
+
+A release target is a type like any other, `release/<target>`: `release/gh` today, `release/cf` and
+`release/modrinth` when those are wired. The consumer's own release workflow reads the targets out of
+this list, and the type owns `release.yml` in `templates.jsonl`, so a repository that lists no
+`release/*` type never receives the release loop, and one that lists two publishes to both without a
+second workflow.
 
 ### Which templates a consumer gets
 
@@ -121,14 +133,15 @@ be staged and which names belong to the tag: a line that ships one jar and a lin
 otherwise bring. The point is that a consumer no longer has to enumerate the templates of the types
 it omits, which is where a stale `skip` entry used to come from.
 
-`tests/template-sets.sh` pins the resulting set for every consumer against
-`tests/template-sets.tsv`. A template that starts or stops reaching a repository has to be recorded
-there - `bash tests/template-sets.sh --update` - and reviewed with the change that caused it; the
-test fails otherwise, and it runs on every pull request.
+`<product>/tests/template-sets.sh` pins the resulting set for that product's consumers against
+`<product>/tests/template-sets.tsv`. A template that starts or stops reaching a repository has to be
+recorded there - `bash <product>/tests/template-sets.sh --update` - and reviewed with the change that
+caused it; the test fails otherwise, and it runs on every pull request.
 
-`tests/sync-loop.sh` covers the other half by running the sync against a stub `gh`: which templates
-become blobs, what each branch's tree adds and deletes, and the commit it writes. A loop that
-installs nothing reports "already matches this commit", so the sets alone cannot catch it.
+`<product>/tests/sync-loop.sh` covers the other half by running that product's sync against a stub
+`gh`: which templates become blobs, what each branch's tree adds and deletes, and the commit it
+writes. A loop that installs nothing reports "already matches this commit", so the sets alone cannot
+catch it.
 
 The sync targets **every version line** — each `<version>/main` and `<version>/development`, plus
 the repository's default branch. A workflow file only triggers on a branch that carries it (a push
@@ -145,6 +158,8 @@ default branch would leave every older Minecraft line with no shared checks at a
 | `issues` | issue and issue-comment events | `version-check`, `confirm-version` |
 | `rules` | pull request, on `pull_request_target` | `check` |
 | `matrix` | not dispatched: called by a consumer's validation workflow, after its test slot | none — the type is a multi-job workflow, not an action |
+| `node-matrix` | not dispatched: the `matrix` type one product over, one job per node | none — a multi-job workflow, not an action |
+| `node-suites` | label-gated pull request, plus manual dispatch | none — the whole-tree sweep is a workflow, not an action |
 | `release-assets` | release workflows, by reference | `check` |
 | `slot` | not dispatched: called by a consumer's own jobs, plus the synced scheduler | `run` (`take`, `take-chore`, `release`, `event`) |
 
@@ -157,7 +172,7 @@ to prevent. The caller is the type's template, so listing `matrix` in `types` br
 not on a PR. Call it directly:
 
 ```yaml
-- uses: kirjorjos/ci/minecraft-mods/types/release-assets/check@minecraft-mods/v1
+- uses: kirjorjos/ci/mc-mods-version-branches/types/release-assets/check@mc-mods-version-branches/v4
   with:
     minecraft-version: "1.19.2"
     version: "2.0.0"
@@ -187,7 +202,7 @@ A consumer wires two things:
    a dispatched run's checks attach to the default branch and could never satisfy it.
 
 ```yaml
-- uses: kirjorjos/ci/minecraft-mods/types/slot/run@minecraft-mods/v1
+- uses: kirjorjos/ci/mc-mods-version-branches/types/slot/run@mc-mods-version-branches/v4
   env:
     GH_TOKEN: ${{ steps.app.outputs.token }}
   with:
@@ -239,7 +254,7 @@ is, falling back to its id, which is why the check is about jobs rather than wor
 
 Reading another repository's rulesets needs `administration: read` on the app, and its Actions event
 policies need `administration: write` - that endpoint has no read-only form - so `rulesets.yml` asks
-for write and one token carries both halves. `scripts/rulesets.rb` can also be run against a
+for write and one token carries both halves. `.github/scripts/rulesets.rb` can also be run against a
 checkout and exported lists (`--workflows`, `--rulesets`, `--policies`), which is how the matching
 rules are exercised without a ruleset to break.
 
@@ -251,12 +266,45 @@ rules are exercised without a ruleset to break.
 2. Add `.github/workflows/type-<type>.yml` (`on: workflow_call`).
 3. Add one job to `.github/workflows/dispatch.yml` gated on
    `contains(fromJSON(needs.resolve.outputs.types), '<type>')` — `jobs.<id>.uses` cannot be built from
-   a matrix, so the type list is enumerated once, there.
-4. List it in the relevant `consumers.jsonl` entries.
+   a matrix, so the type list is enumerated once, there. A type whose workflow triggers itself
+   (`release/gh`, `node-suites`, `fork-sync`) needs no dispatch job: it is listed only so that
+   `templates.jsonl` can make the file follow it.
+4. List it in the relevant `<product>/consumers.jsonl` entries.
+
+## The single tree (`mc-mods-stonecutter/`)
+
+A Stonecutter repository holds every version x loader in one tree: `versions.json` names each node and
+the script that builds it, and the nodes are subprojects (`versions/1.19.2-fabric`). Branch lines
+still exist - a pull request targets `<mc>/development` - but a line is no longer a *version*: the
+same tree sits on every line, and a node is what a test runs against.
+
+That is the whole difference from `mc-mods-version-branches/`, and it is confined to one axis:
+
+| | `mc-mods-version-branches/` | `mc-mods-stonecutter/` |
+|---|---|---|
+| matrix axis | the line's `loaders` from `.github/metadata.json` | every node in `versions.json` |
+| one leg runs | `test<Loader>All` / `test<Loader>Shots` | `test-<node>` / `run-<node>-shots` |
+| captures land in | `src/<loader>/mod/run/client/screenshots` | `versions/<node>/run/client/screenshots` |
+| baselines | `tests/baselines/<loader>/` | `tests/baselines/<loader>/` (still per loader: every node of one loader shares its pictures) |
+
+The `node-matrix` type (`type-node-matrix.yml`) is that axis; everything else - the entry workflow, the
+slot, the post-merge chore, the release loop, the issue and rules types - is the version-branches
+product's file with this product's paths and tag. `node-suites` is the other half: a deliberate sweep
+across every node, on a pull request only while it carries the `node-suites` label, because sixty
+jobs is a release gate rather than something each push pays for.
+
+```yaml
+- uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1
+```
+
+A repository that moves from version-branches to the single tree changes product, not wiring: its
+list entry moves from one folder's `consumers.jsonl` to the other's, and its `types` become
+`node-matrix` and `node-suites` in place of `matrix`. No repository is in both lists - the two
+layouts cannot share a tree.
 
 ## AppImage forks (`appimages/`)
 
-A second product type, for public forks of an upstream AppImage project that carry custom source
+The `appimages/` product, for public forks of an upstream AppImage project that carry custom source
 commits. It is not a pull-request check: the workflow runs on a schedule inside the fork.
 
 How the replay works, and why: a custom commit that never moves can only conflict with an upstream
@@ -286,7 +334,7 @@ One-time setup for an app:
    `.github/appimage-fork-sync.json` on the default branch, commit, and put the custom commits on
    `develop` (and release branches as needed). Enable issues on the fork — a new fork has them off,
    and they are the only channel a failed replay reports through.
-2. Add the fork to `consumers.jsonl` with `"product":"appimages","types":["fork-sync"]` only once
+2. Add the fork to `appimages/consumers.jsonl` with `"types":["fork-sync"]` only once
    the repository exists — the sync writes to every registered repo, so a registry entry for a fork
    that is not there yet fails the run. The type ships the workflow template; no `type-*.yml` in
    this repository is involved (there is no pull-request check of that name).

@@ -1,18 +1,18 @@
 name: Sync shared files
 
-# Pushes this product's templates onto every version line of every registered consumer - each
-# `<version>/main` and `<version>/development` - and creates its labels. Both halves matter: a push
+# Pushes every product's templates onto every version line of that product's consumers - each
+# `<version>/main` and `<version>/development` - and creates their labels. Both halves matter: a push
 # runs the workflow file on the pushed branch and a pull request runs its base branch's copy, so a
-# branch without the file simply never gets shared checks.
+# branch without the file simply never gets shared checks. Each product is self-contained, so this
+# runs one sync per product folder and a product's own list decides who it reaches.
 on:
   push:
     branches:
       - main
     paths:
       - "appimages/**"
-      - "minecraft-mods/**"
-      - "consumers.jsonl"
-      - "scripts/**"
+      - "mc-mods-version-branches/**"
+      - "mc-mods-stonecutter/**"
       - ".github/workflows/sync.yml"
   workflow_dispatch:
 
@@ -58,21 +58,32 @@ jobs:
           echo "app=$APP_SLUG installation=$INSTALLATION"
           set -uo pipefail
           failed=0
-          while IFS= read -r line; do
-            if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
-            if ! repo=$(jq -er '.repo' <<<"$line"); then continue; fi
-            if ! out=$(gh api -X POST "repos/$repo/git/blobs" -f encoding=utf-8 \
-              -f content="probe" --jq .sha 2>&1); then
-              echo "::error::$repo: the app cannot write (contents: write is not granted to the installation): $out"
-              failed=1
-              continue
-            fi
-            echo "$repo: writable (probe blob ${out:0:7})"
-          done < consumers.jsonl
+          for list in appimages/consumers.jsonl mc-mods-version-branches/consumers.jsonl \
+            mc-mods-stonecutter/consumers.jsonl; do
+            while IFS= read -r line; do
+              if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
+              if ! repo=$(jq -er '.repo' <<<"$line"); then continue; fi
+              if ! out=$(gh api -X POST "repos/$repo/git/blobs" -f encoding=utf-8 \
+                -f content="probe" --jq .sha 2>&1); then
+                echo "::error::$repo: the app cannot write (contents: write is not granted to the installation): $out"
+                failed=1
+                continue
+              fi
+              echo "$repo: writable (probe blob ${out:0:7})"
+            done < "$list"
+          done
           exit "$failed"
 
       - name: Sync
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           SOURCE_SHA: ${{ github.sha }}
-        run: bash scripts/sync.sh
+        run: |
+          set -uo pipefail
+          failed=0
+          for product in appimages mc-mods-version-branches mc-mods-stonecutter; do
+            echo "::group::$product"
+            bash "$product/scripts/sync.sh" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"

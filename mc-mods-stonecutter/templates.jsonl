@@ -1,0 +1,6 @@
+{"path":".github/workflows/minecheck-slot.yml","types":["screenshots"]}
+{"path":".github/workflows/node-suites.yml","types":["node-suites"]}
+{"path":".github/workflows/post-merge-screenshot-sync.yml","types":["screenshots"]}
+{"path":".github/workflows/pr-screenshot-comment.yml","types":["screenshots"]}
+{"path":".github/workflows/pr-validation.yml","types":["matrix"]}
+{"path":".github/workflows/release.yml","types":["release/gh"]}

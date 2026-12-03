@@ -50,4 +50,4 @@ jobs:
           java-version: ${{ steps.jdk.outputs.versions }}
 
       - name: Build
-        uses: kirjorjos/ci/minecraft-mods/types/build/run@minecraft-mods/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/build/run@mc-mods-version-branches/v3

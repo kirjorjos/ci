@@ -51,4 +51,4 @@ jobs:
         if: steps.app.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: ruby scripts/rulesets.rb
+        run: ruby .github/scripts/rulesets.rb

@@ -70,7 +70,7 @@ jobs:
       # every loader's GL stack is in the base image. Declared by the consumer, so this workflow
       # stays loader-agnostic.
       - name: Run the repository's setup steps
-        uses: kirjorjos/ci/minecraft-mods/setup@minecraft-mods/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/setup@mc-mods-version-branches/v3
 
       # Cold, a leg spends minutes fetching the wrapper, Minecraft and the loader before Gradle runs
       # a task: 389 s against an empty GRADLE_USER_HOME and 35 s against a restored one, measured on
@@ -100,7 +100,7 @@ jobs:
             ${{ runner.os }}-gradle-deps-${{ matrix.loader }}-
 
       - name: Run the suite
-        uses: kirjorjos/ci/minecraft-mods/types/lifecycle/run@minecraft-mods/v3
+        uses: kirjorjos/ci/mc-mods-version-branches/types/lifecycle/run@mc-mods-version-branches/v3
         with:
           loader: ${{ matrix.loader }}
           task: ${{ matrix.task }}

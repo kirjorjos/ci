@@ -1,0 +1,424 @@
+name: Node matrix
+
+# The build matrix for a single-tree consumer: every Minecraft version x loader is a node in
+# `versions.json`, so the axis is the node rather than one branch's loader. Everything else is the
+# `matrix` type's shape - plan, formatting plus the plugin's tests, one test job per axis value, the
+# packaged-jar boot, and the single aggregate verdict the caller folds into its required check -
+# because the two layouts differ in what a leg is, not in what a pull request has to prove.
+#
+# Not dispatched, for the same reason as `matrix`: a consumer's own validation workflow calls it, so
+# it runs inside the pull request's own run, which is where the required context is reported from and
+# where that version line's test slot is held.
+on:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: Git ref to check out. Empty means the branch the run is on.
+        required: false
+        type: string
+        default: ''
+      compare_baselines:
+        description: Branch whose tests/baselines/ to compare screenshots against. Empty means the checked-out ref.
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-22.04
+    outputs:
+      nodes: ${{ steps.read.outputs.nodes }}
+      jdk: ${{ steps.read.outputs.jdk }}
+      checktask: ${{ steps.read.outputs.checktask }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Read the node list
+        id: read
+        run: |
+          set -euo pipefail
+          # The tree is the node list: `versions.json` carries one `node:minecraft:script` entry per
+          # node, and the node is the axis. A repository with no such file is not a single tree and
+          # has nothing for this matrix to build, which is a configuration error rather than an
+          # empty matrix.
+          file=versions.json
+          if [[ ! -f "$file" ]]; then
+            echo "::error::$file is missing; the stonecutter product builds one tree of nodes"
+            exit 1
+          fi
+          nodes=$(python3 - <<'PY'
+          import json
+
+          with open("versions.json") as handle:
+              entries = json.load(handle)["versions"]
+          print(" ".join(entry.split(":")[0] for entry in entries if entry.count(":") == 2))
+          PY
+          )
+          if [[ -z "${nodes// /}" ]]; then
+            echo "::error::$file lists no nodes"
+            exit 1
+          fi
+          # The file comes from the PR's head, so a fork controls it: keep every node to a name that
+          # cannot become an arbitrary Gradle task name.
+          for node in $nodes; do
+            if [[ ! "$node" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+              echo "::error::$file names a node that is not a safe task name: $node"
+              exit 1
+            fi
+          done
+          echo "nodes=$(printf '%s\n' $nodes | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "Nodes: $nodes"
+
+          # The two knobs a product needs: the JDK it builds with, and the task that covers
+          # formatting plus the plugin's own tests. Both default to what this matrix has always run.
+          meta=.github/metadata.json
+          jdk=17
+          checktask=checkModule
+          if [[ -f "$meta" ]]; then
+            jdk="$(jq -r '.build.jdk // 17' "$meta")"
+            checktask="$(jq -r '.build.checkTask // "checkModule"' "$meta")"
+          fi
+          echo "jdk=$jdk" >> "$GITHUB_OUTPUT"
+          echo "checktask=$checktask" >> "$GITHUB_OUTPUT"
+          echo "Building with JDK $jdk, module check '$checktask'"
+
+  module:
+    name: Formatting + plugin
+    needs: plan
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'versions.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Formatting and the plugin's own tests
+        run: |
+          set -euo pipefail
+          ./gradlew ${{ needs.plan.outputs.checktask }} --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+  test:
+    name: test (${{ matrix.node }})
+    needs: plan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Every leg configures the nodes it needs before it runs, and the runners get four jobs at a
+      # time; more in flight only trades memory for wall clock.
+      max-parallel: 20
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.nodes) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      # The legacy nodes run their game sessions on Java 8 and compile against a newer toolchain, so
+      # all three are installed and every one is registered with Gradle: a toolchain Gradle cannot
+      # find is a foojay download at configuration time, and one of those has already taken a green
+      # pull request red.
+      - name: Set up the legacy JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK home
+        run: echo "JDK8_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Keep the JDK 17 home
+        run: echo "JDK17_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the JDKs with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s,%s,%s\n' \
+            "$JDK8_HOME" "$JDK17_HOME" "$JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Install the display and the software GL stack
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa \
+            mesa-utils x11-xserver-utils
+
+      # A client leg needs more than xvfb: LWJGL 2 walks the screen's mode list at boot and the
+      # driver-less image lists none, so the consumer declares what its runner is missing.
+      - name: Run the repository's setup steps
+        uses: kirjorjos/ci/mc-mods-stonecutter/setup@mc-mods-stonecutter/v1
+
+      - name: Use the base branch's baselines
+        if: inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          BASE="${{ inputs.compare_baselines }}"
+          git fetch --no-tags origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
+          base=$(git rev-parse "origin/$BASE")
+          rm -rf tests/baselines
+          if git cat-file -e "$base:tests/baselines" 2>/dev/null; then
+            git checkout "$base" -- tests/baselines
+          fi
+          echo "Comparing screenshots against $BASE ($base)"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-node-${{ matrix.node }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'versions.json', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ matrix.node }}-
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Work out this node's tasks
+        id: names
+        run: |
+          set -euo pipefail
+          node='${{ matrix.node }}'
+          # The baseline tree is per loader - every node of one loader shares its pictures - so the
+          # loader is the node's last segment.
+          echo "loader=${node##*-}" >> "$GITHUB_OUTPUT"
+          echo "all=test-$node" >> "$GITHUB_OUTPUT"
+          echo "shots=run-$node-shots" >> "$GITHUB_OUTPUT"
+
+      - name: Build + run this node's suites
+        id: build
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          set -euo pipefail
+          # Step 1 of the screenshot flow: a picture that differs or is missing here is a *finding*
+          # for the PR comment and the post-merge chore, never a red build; step 2 owns the verdict.
+          REPORT=""
+          MANIFEST=""
+          if [[ -n "${{ inputs.compare_baselines }}" ]]; then
+            REPORT="-Pminecheck.screenshots.report=true"
+            MANIFEST="-Pminecheck.screenshots.manifest=build/minecheck/shots-report/${{ matrix.node }}.jsonl"
+          fi
+          ./gradlew ${{ steps.names.outputs.all }} $REPORT $MANIFEST --continue --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Save the first pass's captures
+        if: always() && inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          src="versions/${{ matrix.node }}/run/client/screenshots"
+          [[ -d "$src" ]] || exit 0
+          mkdir -p "$RUNNER_TEMP/shots-first/${{ matrix.node }}"
+          cp -a "$src/." "$RUNNER_TEMP/shots-first/${{ matrix.node }}/"
+
+      - name: List the baselines this node disagrees with
+        id: changed
+        if: always() && inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changed-baselines"
+          manifest="build/minecheck/shots-report/${{ matrix.node }}.jsonl"
+          {
+            if [[ -f "$manifest" ]]; then jq -r '.path' "$manifest"; fi
+            git status --porcelain -- "tests/baselines/${{ steps.names.outputs.loader }}" \
+              | awk '$1 != "D" {print $NF}' \
+              || true
+          } | sed '/^$/d' | sort -u > "$RUNNER_TEMP/changed-baselines/changed.txt"
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          fi
+          if [[ -s "$RUNNER_TEMP/changed-baselines/changed.txt" ]]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "Every capture for ${{ matrix.node }} already matches - nothing to rerun."
+          fi
+          echo "Changed baselines:"
+          cat "$RUNNER_TEMP/changed-baselines/changed.txt"
+
+      - name: Rerun the divergent captures and require the same bytes
+        if: steps.changed.outputs.any == 'true'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          set -euo pipefail
+          # Step 2, the only screenshot verdict this job owns: identical pixels mean the committed
+          # picture is what changed, and the PR is green.
+          ./gradlew ${{ steps.names.outputs.shots }} --continue --no-daemon --console=plain \
+            -Pminecheck.screenshots.compareDir="$RUNNER_TEMP/shots-first" \
+            -Pminecheck.screenshots.only="$RUNNER_TEMP/changed-baselines/changed.txt" \
+            -Pminecheck.screenshots.manifest="$RUNNER_TEMP/changed-baselines/manifest.jsonl" \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Upload this node's captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.node }}
+          path: |
+            versions/${{ matrix.node }}/run/client/screenshots/**/*.png
+            versions/${{ matrix.node }}/run/client/screenshots/profile.json
+            tests/baselines/${{ steps.names.outputs.loader }}/**/*.png
+            tests/baselines/${{ steps.names.outputs.loader }}/profile.json
+            versions/${{ matrix.node }}/run/client/logs/**
+            versions/${{ matrix.node }}/run/server/logs/**
+            versions/${{ matrix.node }}/run/client/config/minecheck/run-result.json
+            build/reports/**
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the changed baseline list
+        if: always() && inputs.compare_baselines != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: changed-baselines-${{ matrix.node }}
+          path: |
+            ${{ runner.temp }}/changed-baselines/changed.txt
+            ${{ runner.temp }}/changed-baselines/manifest.jsonl
+          retention-days: 1
+
+  boot:
+    name: Boot the packaged jars
+    needs: plan
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Boot every packaged loader jar
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          # The check is a Gradle task, so the task's existence is the opt-in.
+          if ! ./gradlew -q tasks --all --console=plain 2> /dev/null | grep -qw bootPackagedJars; then
+            echo "This tree ships no packaged-jar boot check; nothing to boot."
+            exit 0
+          fi
+          ./gradlew bootPackagedJars --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+  collect:
+    name: Collect
+    needs: test
+    if: always() && inputs.compare_baselines != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download the per-node lists
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: changed-baselines-*
+          path: ${{ runner.temp }}/changed
+
+      - name: Merge them into one list
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changed-baselines"
+          if compgen -G "$RUNNER_TEMP/changed/*" >/dev/null; then
+            find "$RUNNER_TEMP/changed" -name changed.txt -print0 \
+              | xargs -0 -r cat | sed '/^$/d' | sort -u \
+              > "$RUNNER_TEMP/changed-baselines/changed.txt"
+            find "$RUNNER_TEMP/changed" -name manifest.jsonl -print0 \
+              | xargs -0 -r cat > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          else
+            : > "$RUNNER_TEMP/changed-baselines/changed.txt"
+            : > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          fi
+          cat "$RUNNER_TEMP/changed-baselines/changed.txt"
+
+      - name: Upload the changed baseline list
+        uses: actions/upload-artifact@v4
+        with:
+          name: changed-baselines
+          path: |
+            ${{ runner.temp }}/changed-baselines/changed.txt
+            ${{ runner.temp }}/changed-baselines/manifest.jsonl
+          retention-days: 1
+          if-no-files-found: ignore
+
+  tests:
+    name: Tests
+    needs: [plan, module, test, boot]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require every node and the module job
+        run: |
+          set -euo pipefail
+          echo "plan=${{ needs.plan.result }} module=${{ needs.module.result }} test=${{ needs.test.result }} boot=${{ needs.boot.result }}"
+          [[ "${{ needs.plan.result }}" == "success" ]] || { echo "::error::the node plan failed"; exit 1; }
+          [[ "${{ needs.module.result }}" == "success" ]] || { echo "::error::formatting or the plugin tests failed"; exit 1; }
+          [[ "${{ needs.test.result }}" == "success" ]] || { echo "::error::a node failed"; exit 1; }
+          [[ "${{ needs.boot.result }}" == "success" ]] || { echo "::error::a packaged jar did not boot in an installed instance"; exit 1; }
+          echo "Every node passed."
