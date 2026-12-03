@@ -160,6 +160,7 @@ default branch would leave every older Minecraft line with no shared checks at a
 | `matrix` | not dispatched: called by a consumer's validation workflow, after its test slot | none — the type is a multi-job workflow, not an action |
 | `node-matrix` | not dispatched: the `matrix` type one product over, one job per node | none — a multi-job workflow, not an action |
 | `node-suites` | label-gated pull request, plus manual dispatch | none — the whole-tree sweep is a workflow, not an action |
+| `node-screenshots` | not dispatched: owns a tree's slot, mismatch table and post-merge chore | none — those three trigger themselves |
 | `release-assets` | release workflows, by reference | `check` |
 | `slot` | not dispatched: called by a consumer's own jobs, plus the synced scheduler | `run` (`take`, `take-chore`, `release`, `event`) |
 
@@ -285,13 +286,25 @@ That is the whole difference from `mc-mods-version-branches/`, and it is confine
 | matrix axis | the line's `loaders` from `.github/metadata.json` | every node in `versions.json` |
 | one leg runs | `test<Loader>All` / `test<Loader>Shots` | `test-<node>` / `run-<node>-shots` |
 | captures land in | `src/<loader>/mod/run/client/screenshots` | `versions/<node>/run/client/screenshots` |
-| baselines | `tests/baselines/<loader>/` | `tests/baselines/<loader>/` (still per loader: every node of one loader shares its pictures) |
+| baselines | `tests/baselines/<loader>/` | keyed version then loader: `versions/tests/<mc>/baselines/<loader>/`, and `tests/baselines/<loader>/` for the version the root project builds |
 
-The `node-matrix` type (`type-node-matrix.yml`) is that axis; everything else - the entry workflow, the
-slot, the post-merge chore, the release loop, the issue and rules types - is the version-branches
-product's file with this product's paths and tag. `node-suites` is the other half: a deliberate sweep
-across every node, on a pull request only while it carries the `node-suites` label, because sixty
-jobs is a release gate rather than something each push pays for.
+The `node-matrix` type (`type-node-matrix.yml`) is that axis: it captures each node into
+`versions/<node>/run/client/screenshots`, compares against the base branch's baseline tree for that
+version and loader, uploads one artifact per node, and the merged `changed-baselines` manifest is
+what the mismatch table reads and the chore applies. Everything else - the entry workflow, the slot,
+the post-merge chore, the release loop, the issue and rules types - is the version-branches product's
+file with this product's paths and tag, except that the tree's three screenshot templates are owned
+by `node-screenshots` rather than `screenshots`: the `screenshots` type's dispatched job is a
+branch-per-loader capture, and there is nothing for it to capture in a tree, so a tree lists no such
+type and nothing dispatches. `node-suites` is the other half: a deliberate sweep across every node,
+on a pull request only while it carries the `node-suites` label, because sixty jobs is a release gate
+rather than something each push pays for.
+
+A baseline path is the contract between the four pieces, and it is keyed version then loader -
+`versions/tests/1.19.3/baselines/fabric/world-settled.png`, or `tests/baselines/fabric/...` for the
+version the root project builds. The manifest carries it, the table groups by it, and the chore
+writes it; no workflow derives a baseline root from a loader, because in a tree that would compare
+every version against the root project's pictures.
 
 ```yaml
 - uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1

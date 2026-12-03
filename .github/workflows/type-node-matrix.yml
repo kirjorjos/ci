@@ -214,11 +214,23 @@ jobs:
           BASE="${{ inputs.compare_baselines }}"
           git fetch --no-tags origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
           base=$(git rev-parse "origin/$BASE")
-          rm -rf tests/baselines
-          if git cat-file -e "$base:tests/baselines" 2>/dev/null; then
-            git checkout "$base" -- tests/baselines
-          fi
-          echo "Comparing screenshots against $BASE ($base)"
+          # A tree keeps one baseline tree per Minecraft version, keyed version then loader:
+          # `versions/tests/<mc>/baselines/<loader>` for a node that has its own tests tree, and
+          # `tests/baselines/<loader>` for the version the root project builds. Every one of them
+          # has to come from the base branch, because a pull request's own pictures prove nothing
+          # about the branch it targets. Only the `baselines` directories are taken: the rest of
+          # `versions/tests/<mc>` is the pull request's own work.
+          roots=(tests/baselines)
+          while IFS= read -r dir; do
+            roots+=("versions/tests/$dir/baselines")
+          done < <(git ls-tree -d --name-only "$base" -- versions/tests 2>/dev/null | sed 's|versions/tests/||')
+          for root in "${roots[@]}"; do
+            rm -rf "$root"
+            if git cat-file -e "$base:$root" 2>/dev/null; then
+              git checkout "$base" -- "$root"
+            fi
+          done
+          echo "Comparing screenshots against $BASE ($base): ${roots[*]}"
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -238,9 +250,9 @@ jobs:
         run: |
           set -euo pipefail
           node='${{ matrix.node }}'
-          # The baseline tree is per loader - every node of one loader shares its pictures - so the
-          # loader is the node's last segment.
-          echo "loader=${node##*-}" >> "$GITHUB_OUTPUT"
+          # No baseline root is derived here: a tree has one per version, and the paths the
+          # manifest names already carry it. Guessing `tests/baselines/<loader>` would compare every
+          # node against the root project's pictures.
           echo "all=test-$node" >> "$GITHUB_OUTPUT"
           echo "shots=run-$node-shots" >> "$GITHUB_OUTPUT"
 
@@ -280,7 +292,11 @@ jobs:
           manifest="build/minecheck/shots-report/${{ matrix.node }}.jsonl"
           {
             if [[ -f "$manifest" ]]; then jq -r '.path' "$manifest"; fi
-            git status --porcelain -- "tests/baselines/${{ steps.names.outputs.loader }}" \
+            # Report mode writes a missing baseline into the tree it compared against, so a
+            # baseline this node has never had is only visible in the working tree. Both roots are
+            # read, because which one applies is the node's, not this workflow's, decision.
+            git status --porcelain -- \
+              ':(glob)tests/baselines/**' ':(glob)versions/tests/*/baselines/**' \
               | awk '$1 != "D" {print $NF}' \
               || true
           } | sed '/^$/d' | sort -u > "$RUNNER_TEMP/changed-baselines/changed.txt"
@@ -319,8 +335,9 @@ jobs:
           path: |
             versions/${{ matrix.node }}/run/client/screenshots/**/*.png
             versions/${{ matrix.node }}/run/client/screenshots/profile.json
-            tests/baselines/${{ steps.names.outputs.loader }}/**/*.png
-            tests/baselines/${{ steps.names.outputs.loader }}/profile.json
+            tests/baselines/**/*.png
+            tests/baselines/**/profile.json
+            versions/tests/**/baselines/**
             versions/${{ matrix.node }}/run/client/logs/**
             versions/${{ matrix.node }}/run/server/logs/**
             versions/${{ matrix.node }}/run/client/config/minecheck/run-result.json
@@ -389,8 +406,17 @@ jobs:
             find "$RUNNER_TEMP/changed" -name changed.txt -print0 \
               | xargs -0 -r cat | sed '/^$/d' | sort -u \
               > "$RUNNER_TEMP/changed-baselines/changed.txt"
-            find "$RUNNER_TEMP/changed" -name manifest.jsonl -print0 \
-              | xargs -0 -r cat > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+            # Each leg's manifest names the committed baselines that diverged, not the node that
+            # produced the pictures. The node is added here, from the artifact's own name, because
+            # the post-merge chore has to fetch exactly that node's captures to write them back.
+            : > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+            for dir in "$RUNNER_TEMP"/changed/changed-baselines-*; do
+              [[ -f "$dir/manifest.jsonl" ]] || continue
+              node="$(basename "$dir")"
+              node="${node#changed-baselines-}"
+              jq -c --arg node "$node" '. + {node: $node}' "$dir/manifest.jsonl" \
+                >> "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+            done
           else
             : > "$RUNNER_TEMP/changed-baselines/changed.txt"
             : > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"

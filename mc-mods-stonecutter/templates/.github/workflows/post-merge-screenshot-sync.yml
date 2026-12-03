@@ -123,34 +123,6 @@ jobs:
           token: ${{ steps.app.outputs.token }}
           fetch-depth: 0
 
-      - name: Set up JDK 17
-        if: steps.guard.outputs.skip == 'false'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install xvfb
-        if: steps.guard.outputs.skip == 'false'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb
-
-      - name: Cache Gradle
-        if: steps.guard.outputs.skip == 'false'
-        uses: actions/cache@v4
-        with:
-          # The dependency cache, not the whole Gradle home: the loader trees beside `modules-2`
-          # (`unimined`, `forge_gradle`, `minecraft`, ...) reach several GB and are rebuilt on a miss.
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/caches/build-cache-1
-            ~/.gradle/caches/jars-*
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-deps-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts') }}
-          restore-keys: |
-            ${{ runner.os }}-gradle-deps-
-
       - name: Resolve the merged pull request
         id: plan
         if: steps.guard.outputs.skip == 'false'
@@ -219,8 +191,12 @@ jobs:
         run: |
           set -euo pipefail
           changed=0
-          while IFS=$'\t' read -r loader path kind; do
-            [[ -n "${loader:-}" ]] || continue
+          while IFS=$'\t' read -r node path kind; do
+            [[ -n "${path:-}" ]] || continue
+            if [[ -z "${node:-}" ]]; then
+              echo "::warning::$path names no capture leg, so its picture cannot be fetched"
+              continue
+            fi
             case "$kind" in
               deletion)
                 if [[ -f "$path" ]]; then
@@ -230,15 +206,18 @@ jobs:
                 fi
                 ;;
               addition | change)
-                captures="$RUNNER_TEMP/captures/$loader"
+                # One artifact per node, named for the leg that produced the picture. The baseline
+                # path says which version and loader it belongs to; only the leg says which jar to
+                # fetch it from, and a version has one leg per loader.
+                captures="$RUNNER_TEMP/captures/$node"
                 if [[ ! -d "$captures" ]]; then
-                  gh run download "$RUN_ID" --repo "$REPO" -n "screenshots-$loader" -D "$captures" \
-                    || echo "::warning::no screenshots-$loader artifact in run $RUN_ID"
+                  gh run download "$RUN_ID" --repo "$REPO" -n "screenshots-$node" -D "$captures" \
+                    || echo "::warning::no screenshots-$node artifact in run $RUN_ID"
                 fi
                 name="$(basename "$path")"
                 src="$(find "$captures" -path "*/screenshots/$name" -type f -print -quit 2>/dev/null || true)"
                 if [[ -z "$src" ]]; then
-                  echo "::warning::no capture named $name in the run's artifact"
+                  echo "::warning::no capture named $name in $node's artifact"
                   continue
                 fi
                 mkdir -p "$(dirname "$path")"
@@ -250,73 +229,46 @@ jobs:
                 echo "::warning::unknown class '$kind' for $path"
                 ;;
             esac
-          done < <(jq -r '"\(.path | split("/")[2])\t\(.path)\t\(.class)"' "$MANIFEST")
+          done < <(jq -r '[(.node // ""), .path, .class] | @tsv' "$MANIFEST")
           # The capture profile is half of what a baseline set is: a difference in it fails every
-          # picture of that loader, and the manifest names pictures only, so nothing above ever
-          # writes it and the committed profile outlived the renderer it described. The artifact
-          # carries the run's profile beside its captures, one copy per loader whose captures this
-          # step fetched, so each of those writes it too.
+          # picture of that version and loader, and the manifest names pictures only, so nothing
+          # above ever writes it and the committed profile outlived the renderer it described. Each
+          # fetched node's artifact carries the run's profile beside its captures, and it belongs in
+          # every baseline tree that node's pictures went to - the pair names the tree, not the leg.
           for captures in "$RUNNER_TEMP"/captures/*; do
             [[ -d "$captures" ]] || continue
-            loader="$(basename "$captures")"
+            node="$(basename "$captures")"
             src="$(find "$captures" -path '*/screenshots/profile.json' -type f -print -quit 2>/dev/null || true)"
             [[ -n "$src" ]] || continue
-            path="tests/baselines/$loader/profile.json"
-            if cmp -s "$src" "$path"; then
-              continue
-            fi
-            mkdir -p "$(dirname "$path")"
-            cp "$src" "$path"
-            echo "wrote $path from $src"
-            changed=1
+            while IFS= read -r dir; do
+              [[ -n "$dir" ]] || continue
+              path="$dir/profile.json"
+              if cmp -s "$src" "$path"; then
+                continue
+              fi
+              mkdir -p "$dir"
+              cp "$src" "$path"
+              echo "wrote $path from $src"
+              changed=1
+            done < <(jq -r --arg node "$node" 'select(.node == $node) | .path' "$MANIFEST" \
+              | while IFS= read -r picture; do dirname "$picture"; done | sort -u)
           done
           if [[ "$changed" == "0" ]]; then
             echo "The manifest named nothing this tree still needs - nothing to write."
           fi
 
-      - name: Re-render when the artifacts expired
+      - name: Say so when the run's artifact expired
         if: >-
           steps.plan.outputs.found == 'true' &&
           steps.artifacts.outcome != 'success'
-        env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ steps.plan.outputs.number }}
         run: |
           set -euo pipefail
-          # The artifact is the expiry check: a failed download means it is gone, so the pictures
-          # are re-rendered instead. The PR comment names the loaders and the deleted files.
-          gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[].body' \
-            > "$RUNNER_TEMP/comments.txt" || true
-          loaders="$(grep -oE 'tests/baselines/[a-z]+/' "$RUNNER_TEMP/comments.txt" 2>/dev/null \
-            | cut -d/ -f3 | sort -u | tr '\n' ' ' || true)"
-          if [[ -z "$loaders" ]]; then
-            echo "The pull request reported no baselines - nothing to regenerate."
-            exit 0
-          fi
-
-          tasks=""
-          for loader in $loaders; do
-            cap="$(printf '%s' "${loader:0:1}" | tr '[:lower:]' '[:upper:]')"
-            tasks="$tasks test${cap}${loader:1}Shots"
-          done
-
-          # A deleted baseline is removed first: re-rendering must not resurrect it.
-          grep -E '^\|.*\| *(deletion) *\|$' "$RUNNER_TEMP/comments.txt" \
-            | grep -oE '`[^`]+\.png`' | tr -d '`' > "$RUNNER_TEMP/deleted.txt" || true
-          while IFS= read -r name; do
-            [[ -n "$name" ]] || continue
-            for loader in $loaders; do
-              git rm -f --ignore-unmatch "tests/baselines/$loader/$name" >/dev/null 2>&1 || true
-            done
-          done < "$RUNNER_TEMP/deleted.txt"
-
-          echo "Regenerating:$tasks"
-          ./gradlew $tasks --continue --no-daemon --console=plain \
-            -Pminecheck.screenshots.update=true -Pminecheck.baselines=ci \
-            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
-            -Dorg.gradle.worker.jvmargs="-Xmx2g"
-        timeout-minutes: 90
+          # No re-render here on purpose. A tree captures one node at a time and keys the picture by
+          # version and loader, so which nodes to rebuild is only knowable from the manifest that
+          # expired - and rebuilding all of them to recover from a missing artifact would spend the
+          # whole matrix on a merge. Reporting that it could not be done, against leaving the merged
+          # pictures silently stale, is the smaller cost, and the artifact is retained for a week.
+          echo "::warning::the changed-baselines artifact of the PR validation run for ${{ steps.plan.outputs.head_sha }} has expired, so the baselines it reported were not written back to ${{ github.ref_name }}. Re-run PR validation for that commit, then push to this line again and this chore applies them."
 
       - name: Commit and push the synced baselines
         id: commit
@@ -327,13 +279,18 @@ jobs:
           # only finding was a deletion read a clean tree here and left the picture in place. The
           # porcelain listing reads the index as well, which covers a staged deletion, a copied
           # capture and an untouched picture in the one check.
-          if [[ -z "$(git status --porcelain -- tests/baselines)" ]]; then
+          roots=(tests/baselines)
+          while IFS= read -r dir; do
+            roots+=("versions/tests/$dir/baselines")
+          done < <(git ls-tree -d --name-only HEAD -- versions/tests 2>/dev/null | sed 's|versions/tests/||')
+          status="$(git status --porcelain -- "${roots[@]}")"
+          if [[ -z "$status" ]]; then
             echo "The committed pictures already match what this merge produced - nothing to commit."
             echo "committed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git status --porcelain -- tests/baselines
-          git add -- tests/baselines
+          printf '%s\n' "$status"
+          git add -A -- "${roots[@]}"
           git -c user.name="ci-pipeline-commits[bot]" \
               -c user.email="ci-pipeline-commits[bot]@users.noreply.github.com" \
               commit -m "chore: sync screenshot baselines (${{ steps.plan.outputs.mc }})"

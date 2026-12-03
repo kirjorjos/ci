@@ -55,13 +55,20 @@ jobs:
           script: |
             const fs = require("node:fs");
             const run = context.payload.workflow_run;
-            // A loader id is what the matrix already accepts: lowercase, digits and dashes. The
-            // manifest arrives from the pull request's own artifacts, so the path is checked rather
-            // than trusted - it decides which baseline tree the post-merge chore later rewrites.
-            const baseline = /^tests\/baselines\/[a-z0-9][a-z0-9-]*\/[^/]+\.png$/;
+            // A tree keys its baselines version then loader - `versions/tests/<mc>/baselines/
+            // <loader>/<file>` for a node with a tests tree of its own, `tests/baselines/<loader>/
+            // <file>` for the version the root project builds. A loader id is lowercase, digits and
+            // dashes; a Minecraft version is digits and dots. The manifest arrives from the pull
+            // request's own artifacts, so the path is checked rather than trusted: it names the
+            // committed picture the post-merge chore later rewrites.
+            const baseline =
+              /^(?:tests\/baselines|versions\/tests\/[0-9][0-9.]*\/baselines)\/[a-z0-9][a-z0-9-]*\/[^/]+\.png$/;
 
-            // One JSON object per line, written by the screenshot task in report mode:
-            // {"path":"tests/baselines/fabric/world-settled.png","class":"change"}
+            // One JSON object per line, written by the screenshot task in report mode. The node is
+            // added by the matrix's collect job, because the pictures alone do not say which
+            // capture leg produced them:
+            // {"path":"versions/tests/1.19.3/baselines/fabric/world-settled.png","class":"change",
+            //  "node":"1.19.3-fabric"}
             const entries = [];
             if (fs.existsSync(process.env.MANIFEST)) {
               for (const line of fs.readFileSync(process.env.MANIFEST, "utf8").split("\n")) {
@@ -78,7 +85,11 @@ jobs:
                   core.warning(`Ignoring unexpected manifest entry: ${trimmed}`);
                   continue;
                 }
-                entries.push({ path: entry.path, kind: entry.class || "change" });
+                entries.push({
+                  path: entry.path,
+                  kind: entry.class || "change",
+                  node: typeof entry.node === "string" ? entry.node : "",
+                });
               }
             }
             core.setOutput("count", String(entries.length));
@@ -106,21 +117,35 @@ jobs:
             core.setOutput("number", String(number));
             core.setOutput("sha", sha);
 
-            // Group by loader so the table answers "what did each loader do", which is how a
-            // mismatch is acted on: it decides which baseline tree the chore rewrites.
-            const byLoader = new Map();
+            // Group by version and loader, which is how the path is keyed and how a mismatch is
+            // acted on: that pair names the baseline tree the chore rewrites. `root` is the version
+            // the tree's own root project builds, whose tests tree is the repository root rather
+            // than `versions/tests/<mc>`.
+            const tree = (path) => {
+              const parts = path.split("/");
+              const at = parts.indexOf("baselines");
+              return {
+                mc: parts[0] === "versions" ? parts[2] : "root",
+                loader: at >= 0 && at + 1 < parts.length ? parts[at + 1] : "?",
+              };
+            };
+            const byTree = new Map();
             for (const entry of entries) {
-              const loader = entry.path.split("/")[2];
-              if (!byLoader.has(loader)) byLoader.set(loader, []);
-              byLoader.get(loader).push(entry);
+              const { mc, loader } = tree(entry.path);
+              const key = `${mc}\t${loader}`;
+              if (!byTree.has(key)) byTree.set(key, { mc, loader, list: [] });
+              byTree.get(key).list.push(entry);
             }
 
             const green = process.env.CONCLUSION === "success";
             const rows = [];
-            for (const [loader, list] of [...byLoader].sort((a, b) => a[0].localeCompare(b[0]))) {
-              rows.push(`| loader | ${loader} | |`);
-              for (const entry of list) {
-                rows.push(`| | \`${entry.path.split("/").pop()}\` | ${entry.kind} |`);
+            const groups = [...byTree.values()].sort(
+              (a, b) => a.mc.localeCompare(b.mc) || a.loader.localeCompare(b.loader),
+            );
+            for (const group of groups) {
+              rows.push(`| ${group.mc} | ${group.loader} | | |`);
+              for (const entry of group.list) {
+                rows.push(`| | | \`${entry.path.split("/").pop()}\` | ${entry.kind} |`);
               }
             }
 
@@ -130,8 +155,8 @@ jobs:
               "",
               `Screenshot baselines differ from \`${base}\` at commit \`${sha.slice(0, 7)}\` (${entries.length} capture${entries.length === 1 ? "" : "s"}):`,
               "",
-              "| loader | capture | class |",
-              "|---|---|---|",
+              "| minecraft | loader | capture | class |",
+              "|---|---|---|---|",
               ...rows,
               "",
               green

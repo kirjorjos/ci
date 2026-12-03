@@ -1,6 +1,6 @@
-{"path":".github/workflows/minecheck-slot.yml","types":["screenshots"]}
+{"path":".github/workflows/minecheck-slot.yml","types":["node-screenshots"]}
 {"path":".github/workflows/node-suites.yml","types":["node-suites"]}
-{"path":".github/workflows/post-merge-screenshot-sync.yml","types":["screenshots"]}
-{"path":".github/workflows/pr-screenshot-comment.yml","types":["screenshots"]}
-{"path":".github/workflows/pr-validation.yml","types":["matrix"]}
+{"path":".github/workflows/post-merge-screenshot-sync.yml","types":["node-screenshots"]}
+{"path":".github/workflows/pr-screenshot-comment.yml","types":["node-screenshots"]}
+{"path":".github/workflows/pr-validation.yml","types":["node-matrix"]}
 {"path":".github/workflows/release.yml","types":["release/gh"]}
