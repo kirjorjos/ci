@@ -4,7 +4,7 @@
 # merge happened the moment the pull request existed, so the suite the promotion had just started
 # could not have said anything about what was published.
 #
-# The step is extracted from release.yml rather than copied. `gh` is a stub: one call answers the
+# Both steps are extracted from release.yml rather than copied. `gh` is a stub: one call answers the
 # check list and one records the merge.
 #
 #   bash mc-mods-stonecutter/tests/release-promotion.sh
@@ -18,23 +18,32 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin"
 
-step=$work/merge.sh
-awk '
-  /^ *- name: Merge the promotion PRs$/ { found = 1 }
-  found && !grab && /^ *run: \|$/ { grab = 1; next }
-  grab {
-    if ($0 ~ /^[[:space:]]*$/) { print ""; next }
-    match($0, /^ */)
-    if (bodyindent == "") { bodyindent = RLENGTH }
-    if (RLENGTH < bodyindent) { exit }
-    print substr($0, bodyindent + 1)
-  }
-' "$workflow" > "$step"
+# extract <step name> <destination>
+extract() {
+  awk -v want="$1" '
+    $0 ~ "^ *- name: " want "$" { found = 1 }
+    found && !grab && /^ *run: \|$/ { grab = 1; next }
+    grab {
+      if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+      match($0, /^ */)
+      if (bodyindent == "") { bodyindent = RLENGTH }
+      if (RLENGTH < bodyindent) { exit }
+      print substr($0, bodyindent + 1)
+    }
+  ' "$workflow" > "$2"
+}
 
-if [[ ! -s "$step" ]]; then
-  echo "could not extract the merge step from $workflow" >&2
-  exit 1
-fi
+waitstep=$work/wait.sh
+mergestep=$work/merge.sh
+extract "Wait for the promotion's checks" "$waitstep"
+extract "Merge the promotion PR" "$mergestep"
+
+for step in "$waitstep" "$mergestep"; do
+  if [[ ! -s "$step" ]]; then
+    echo "could not extract $(basename "$step") from $workflow" >&2
+    exit 1
+  fi
+done
 
 cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
@@ -53,13 +62,11 @@ esac
 GH
 chmod +x "$work/bin/gh"
 
-plan='[{"mc":"1.19.2","pr":42,"version":"1.4.0"}]'
 fail=0
-case_run() {
-  local name=$1 checks=$2 want_status=$3 want_merged=$4
-  local status
+run() {
+  local name=$1 step=$2 checks=$3 want_status=$4 want_merged=$5 status
   : > "$work/merged-$name"
-  STUB_CHECKS="$checks" STUB_MERGED="$work/merged-$name" PLAN="$plan" REPO=acme/widget \
+  STUB_CHECKS="$checks" STUB_MERGED="$work/merged-$name" REPO=acme/widget PR=42 \
     PATH="$work/bin:$PATH" bash "$step" > "$work/log-$name" 2>&1
   status=$?
   if [[ "$status" != "$want_status" ]]; then
@@ -77,8 +84,9 @@ case_run() {
   echo "ok $name"
 }
 
-case_run "every check green" '[{"name":"Merge gate","state":"SUCCESS"},{"name":"Validate PR rules","state":"SKIPPED"}]' 0 "42"
-case_run "a check failed" '[{"name":"Merge gate","state":"FAILURE"}]' 1 ""
+run "every check green" "$waitstep" '[{"name":"Merge gate","state":"SUCCESS"},{"name":"Validate PR rules","state":"SKIPPED"}]' 0 ""
+run "a check failed" "$waitstep" '[{"name":"Merge gate","state":"FAILURE"}]' 1 ""
+run "the merge runs" "$mergestep" '[]' 0 "42"
 
 if (( fail )); then
   exit 1
