@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT
 
 product=$work/product
 state=$work/state
-mkdir -p "$product/templates" "$state/branches/1.0/development" "$state/branches/1.0/main"
+mkdir -p "$product/templates" "$state/branches/development" "$state/branches/main"
 
 printf 'shared doc\n' > "$product/templates/a.md"
 printf 'alpha template\n' > "$product/templates/type1.yml"
@@ -35,13 +35,13 @@ cat > "$product/consumers.jsonl" <<'JSONL'
 {"repo":"acme/widget","types":["alpha"],"remove":["old.yml"],"labels":true}
 JSONL
 
-# `a.md` on development is byte-identical to the template, so it must produce no blob entry.
+# `a.md` on the default branch is byte-identical to the template, so it must produce no blob entry.
 # `type1.yml` is absent there although `alpha` is one of the consumer's types, which is what proves a
 # type-owned template reaches the loop at all.
-printf 'shared doc\n' > "$state/branches/1.0/development/a.md"
+printf 'shared doc\n' > "$state/branches/development/a.md"
 # The default branch starts with only the file the registry retires.
-printf 'stale\n' > "$state/branches/1.0/main/old.yml"
-printf '1.0/development\n1.0/main\n' > "$state/branch-names"
+printf 'stale\n' > "$state/branches/development/old.yml"
+printf 'development\nmain\n' > "$state/branch-names"
 : > "$state/log.jsonl"
 
 out=$(cd "$work" && env \
@@ -49,7 +49,7 @@ out=$(cd "$work" && env \
   SOURCE_SHA=test-sha \
   PATH="$here/fake-gh:$PATH" \
   FAKE_GH_DIR="$state" \
-  FAKE_DEFAULT_BRANCH="1.0/development" \
+  FAKE_DEFAULT_BRANCH="development" \
   bash "$root/scripts/sync.sh" "$product" 2>&1)
 status=$?
 printf '%s\n' "$out"
@@ -85,14 +85,15 @@ else:
         paths = sorted((entry["path"], entry["sha"]) for entry in tree)
         by_branch.setdefault(tuple(paths), 0)
         by_branch[tuple(paths)] += 1
-    development = [("type1.yml", sha("alpha template\n"))]
-    default = sorted([("a.md", sha("shared doc\n")), ("type1.yml", sha("alpha template\n")),
-                      ("old.yml", None)])
+    # Two trees, both of two entries: the default branch loses the retired file and gains the
+    # typed one, and the second branch gains the untyped one alongside the typed one.
+    default_tree = sorted([("old.yml", None), ("type1.yml", sha("alpha template\n"))])
+    bare = sorted([("a.md", sha("shared doc\n")), ("type1.yml", sha("alpha template\n"))])
     got = {k for k in by_branch}
-    if tuple(development) not in got:
-        problems.append(f"development tree {sorted(got)} has no entry set == {development}")
-    if tuple(default) not in got:
-        problems.append(f"no tree deletes old.yml and adds a.md + type1.yml; got {sorted(got)}")
+    if tuple(default_tree) not in got:
+        problems.append(f"no tree deletes old.yml and adds type1.yml == {default_tree}; got {sorted(got)}")
+    if tuple(bare) not in got:
+        problems.append(f"no tree adds a.md + type1.yml == {bare}; got {sorted(got)}")
 
 commits = [e["body"] for e in log if e["op"] == "commit"]
 if len(commits) != 2:
@@ -106,7 +107,7 @@ for commit in commits:
         problems.append(f"commit tree {commit.get('tree')!r}")
 
 refs = {e["branch"]: e["sha"] for e in log if e["op"] == "ref"}
-if set(refs) != {"1.0/development", "1.0/main"}:
+if set(refs) != {"development", "main"}:
     problems.append(f"branches moved: {sorted(refs)}")
 if set(refs.values()) != {"commit-new"}:
     problems.append(f"refs point at {sorted(set(refs.values()))}")
@@ -122,8 +123,8 @@ status=$?
 for expected in \
   "skipping type2.yml (no beta type)" \
   "skipping old.yml (no type implies it)" \
-  "Wrote 1 file(s) to acme/widget@1.0/development" \
-  "Wrote 3 file(s) to acme/widget@1.0/main"
+  "Wrote 2 file(s) to acme/widget@development" \
+  "Wrote 2 file(s) to acme/widget@main"
 do
   if ! grep -qF -- "$expected" <<<"$out"; then
     echo "::error::missing from the sync's output: $expected"

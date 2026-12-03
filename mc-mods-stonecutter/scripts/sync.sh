@@ -8,10 +8,10 @@
 # therefore self-contained - `mc-mods-version-branches`, `mc-mods-stonecutter` and `appimages` each
 # carry this same script, and a new product is a directory rather than a branch of this file.
 #
-# "Every version line" is each `<version>/main` and `<version>/development` branch, plus the
-# repository's default branch: a workflow file only triggers on a branch that carries it (pushes run
-# the file on the pushed branch, pull requests run the base branch's copy), so writing one default
-# branch leaves every older Minecraft line without shared checks entirely.
+# "Every version line" in this product is the tree's one line: `development` and `main`, plus the
+# repository's default branch. There is no `<version>/development` here, because the tree builds
+# every Minecraft version from one branch - and matching those anyway would write a workflow that
+# reads `versions.json` onto a 3.x line that has none.
 #
 # `set -e` is not relied on for the per-consumer work: the loop calls `sync_repo` in a condition, and
 # bash disables errexit for the whole body of a function invoked that way. Every call that can fail is
@@ -49,14 +49,15 @@ api() {
   printf '%s' "$out"
 }
 
-# version_lines <repo> — the branches to write, one per line, the default branch first.
+# version_lines <repo> — the branches to write, one per line, the default branch first. A tree has
+# one line: `development`, `main`, and whatever the default branch happens to be called.
 version_lines() {
   local repo="$1" default names
   default=$(api "reading the default branch" "repos/$repo" --jq .default_branch) || return 1
   names=$(api "listing branches" "repos/$repo/branches" --paginate --jq '.[].name') || return 1
   {
     printf '%s\n' "$default"
-    grep -E '(^|/)(main|development)$' <<<"$names" || true
+    grep -Ex '(main|development)' <<<"$names" || true
   } | awk '!seen[$0]++'
 }
 
