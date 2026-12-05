@@ -118,14 +118,20 @@ if mode == "run":
 if mode == "pr":
     command = argv[0] if argv else ""
     if command == "list":
-        sys.stdout.write("[]\n")
+        sys.stdout.write(os.environ.get("FAKE_PR_LIST", "[]") + "\n")
+        sys.exit(0)
+    if command == "checks":
+        sys.stdout.write(os.environ.get("FAKE_CHECKS", "[]") + "\n")
+        sys.exit(0)
+    if command == "edit":
+        record("pr edit", argv)
         sys.exit(0)
     if command == "create":
         record("pr create", argv)
         sys.stdout.write("https://github.com/acme/widget/pull/7\n")
         sys.exit(0)
     if command == "view":
-        sys.stdout.write('{"isDraft": true}\n')
+        sys.stdout.write('{"isDraft": %s}\n' % os.environ.get("FAKE_DRAFT", "true"))
         sys.exit(0)
     if command == "ready":
         record("pr ready", argv)
@@ -288,4 +294,55 @@ if problems:
         print(f"::error::{problem}")
     sys.exit(1)
 print("bump ok: v4.0.1 + major = 5.0.0, promotion opened as a draft and marked ready by the app")
+PY
+
+# A dispatch of a promotion that already has its suite must leave it running: marking it ready a
+# second time cancels the matrix in flight and starts the same two-hour suite over again.
+: > "$state/calls.jsonl"
+out=$(cd "$work" && env \
+  REPO=acme/widget \
+  BUMP=major \
+  DRY_RUN=false \
+  GH_TOKEN=stub-default-token \
+  APP_TOKEN=stub-app-token \
+  FAKE_STATE="$state" \
+  FAKE_PR_LIST='[{"number": 7, "url": "https://github.com/acme/widget/pull/7"}]' \
+  FAKE_CHECKS='[{"name": "Merge gate", "state": "PENDING"}]' \
+  FAKE_DRAFT=false \
+  PATH="$work/bin:$PATH" \
+  python3 "$prepare" 2>&1)
+status=$?
+printf '%s\n' "$out"
+if (( status != 0 )); then
+  echo "::error::re-dispatching an existing promotion exited $status" >&2
+  exit 1
+fi
+
+python3 - "$state" <<'PY'
+import json
+import pathlib
+import sys
+
+state = pathlib.Path(sys.argv[1])
+problems = []
+
+calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines() if line.strip()]
+if [call for call in calls if call["call"] == "pr ready"]:
+    problems.append(
+        "a promotion that already reports checks was marked ready again; that cancels the suite "
+        "it is in the middle of and restarts it"
+    )
+edits = [call for call in calls if call["call"] == "pr edit"]
+if len(edits) != 1:
+    problems.append(f"edited the existing promotion {len(edits)} time(s), expected once")
+elif "Release v5.0.0" not in edits[0]["args"]:
+    problems.append(f"the existing promotion was not retitled to v5.0.0: {edits[0]['args']}")
+if [call for call in calls if call["call"] == "pr create"]:
+    problems.append("opened a second promotion while one was already open")
+
+if problems:
+    for problem in problems:
+        print(f"::error::{problem}")
+    sys.exit(1)
+print("re-dispatch ok: the running suite is left alone and the promotion is retitled")
 PY

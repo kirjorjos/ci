@@ -279,6 +279,21 @@ jobs:
               )
 
 
+          def promotion_checks(number):
+              # `gh pr checks` exits non-zero while a check is pending or red, which is a state and
+              # not a failure of this question: all it answers is whether the run exists.
+              result = gh(
+                  "pr", "checks", str(number), "--repo", REPO,
+                  "--json", "name,state", check=False,
+              )
+              if result.returncode != 0 or not result.stdout.strip():
+                  return []
+              try:
+                  return json.loads(result.stdout)
+              except ValueError:
+                  return []
+
+
           def write_version(version):
               current = json.loads(
                   gh_app("api", f"repos/{REPO}/contents/{VERSIONS_FILE}?ref={DEV}").stdout
@@ -395,14 +410,23 @@ jobs:
               # `github-actions[bot]` (the rule on `main`), so the app cannot open it: it fires
               # `ready_for_review` instead, the one event the promotion's validation answers that
               # needs no new commit.
-              state = gh_json(
+              #
+              # Only when the promotion has no run to wait for. Marking a promotion ready cancels
+              # and restarts the matrix its validation is already in the middle of, so a dispatch
+              # of an existing promotion keeps the suite the head already has.
+              draft = gh_json(
                   "pr", "view", str(number), "--repo", REPO, "--json", "isDraft"
-              )
-              if state["isDraft"]:
+              )["isDraft"]
+              checks = promotion_checks(number)
+              if draft or not checks:
+                  if not draft:
+                      gh_app("pr", "ready", str(number), "--repo", REPO, "--undo")
                   gh_app("pr", "ready", str(number), "--repo", REPO)
               else:
-                  gh_app("pr", "ready", str(number), "--repo", REPO, "--undo")
-                  gh_app("pr", "ready", str(number), "--repo", REPO)
+                  print(
+                      f"::notice::promotion PR #{number} already reports {len(checks)} check(s); "
+                      "its suite is running and is left alone"
+                  )
               means["pr"] = number
               # The bump is carried by a PR that outlives this run, so a failure later in this job
               # must not undo it.
