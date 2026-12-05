@@ -198,12 +198,12 @@ STUB
 cat > "$work/bin/git" <<'STUB'
 #!/usr/bin/env bash
 # The read-only git questions the prepare step asks, answered without a repository: the development
-# branch exists, the tag for the version about to be released does not, and the branch has commits
-# since the last release.
+# branch exists, `v0.0.5` is the last release the version is bumped from, the tag for the version
+# about to be released does not exist yet, and the branch has commits since that release.
 case "$*" in
   *--exit-code*--tags*) exit 1 ;;
   *--exit-code*--heads*) exit 0 ;;
-  *for-each-ref*) exit 0 ;;
+  *for-each-ref*) echo "v0.0.5"; exit 0 ;;
   log\ --oneline*) echo "abc1234 Add the thing"; exit 0 ;;
   *ls-remote*) printf 'base-sha\trefs/heads/development\n'; exit 0 ;;
 esac

@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Pins two things the prepare step got wrong on the 6.0.0 release:
+#
+# 1. The number a release increments is the one the last tag published. `development` carries the
+#    release in flight already incremented (it declared 5.0.0 after v4.0.1 shipped), so bumping the
+#    declared number planned 6.0.0 from a tree whose notes were written for 5.0.0.
+# 2. A pull request the default token opens starts no workflow run, so the promotion arrived with no
+#    checks and the release job's wait gave up on a promotion nothing had validated. The promotion
+#    must stay authored by `github-actions[bot]` (the rule on `main`), so the app token marks the
+#    draft ready instead: `ready_for_review` is the event the promotion's validation answers.
+#
+# The step is extracted from release.yml rather than copied. `gh` and `git` are stubs: the contents
+# API is a file in the state directory, and every pull request call is logged with the token it used.
+#
+#   bash mc-mods-stonecutter/tests/release-bump.sh
+set -uo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(dirname "$here")
+workflow=$root/templates/.github/workflows/release.yml
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+state=$work/state
+mkdir -p "$state" "$work/bin"
+
+prepare=$work/prepare.py
+awk '
+  /name: Preflight, bump and promote$/ { step = 1 }
+  step && /python3 - <<.PY.$/ {
+    grab = 1
+    match($0, /^ */)
+    indent = RLENGTH
+    next
+  }
+  grab {
+    line = substr($0, indent + 1)
+    if (line == "PY") exit
+    print line
+  }
+' "$workflow" > "$prepare"
+
+if [[ ! -s "$prepare" ]]; then
+  echo "::error::$workflow: could not extract the prepare step" >&2
+  exit 1
+fi
+python3 -m py_compile "$prepare" || {
+  echo "::error::$workflow: the prepare step's Python does not compile once extracted"
+  exit 1
+}
+
+# The state the release job found: v4.0.1 is the last release, and the tree declares the number of
+# the release that never happened.
+cat > "$state/gradle.properties" <<'EOF'
+minecheck.version=6.0.0
+EOF
+printf '# Changelog\n\nAdd a thing\n' > "$state/CHANGELOG.md"
+: > "$state/calls.jsonl"
+
+cat > "$work/bin/gh" <<'STUB'
+#!/usr/bin/env python3
+"""A stand-in for `gh` that answers only what release.yml's prepare step asks.
+
+The branch's files live in FAKE_STATE, so the version the step leaves behind is what the test
+asserts on. Every pull request call is appended to `calls.jsonl` with its arguments and the token
+that made it, which is how the test tells the app's `ready_for_review` from no event at all.
+"""
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+state = pathlib.Path(os.environ["FAKE_STATE"])
+log = state / "calls.jsonl"
+
+argv = sys.argv[1:]
+if not argv:
+    sys.exit("stub gh: no arguments")
+mode = argv.pop(0)
+
+
+def record(call, args):
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "call": call,
+            "args": args,
+            "token": os.environ.get("GH_TOKEN"),
+        }) + "\n")
+
+
+def die(message):
+    sys.stderr.write(f"gh: {message}\n")
+    sys.exit(1)
+
+
+def emit(text, jq):
+    if jq is None:
+        sys.stdout.write(text)
+        return
+    done = subprocess.run(["jq", "-r", jq], input=text, text=True, capture_output=True)
+    if done.returncode != 0:
+        sys.stderr.write(done.stderr)
+        sys.exit(1)
+    sys.stdout.write(done.stdout)
+
+
+if mode == "label":
+    sys.exit(0)
+
+if mode == "run":
+    sys.stdout.write("[]\n")
+    sys.exit(0)
+
+if mode == "pr":
+    command = argv[0] if argv else ""
+    if command == "list":
+        sys.stdout.write("[]\n")
+        sys.exit(0)
+    if command == "create":
+        record("pr create", argv)
+        sys.stdout.write("https://github.com/acme/widget/pull/7\n")
+        sys.exit(0)
+    if command == "view":
+        sys.stdout.write('{"isDraft": true}\n')
+        sys.exit(0)
+    if command == "ready":
+        record("pr ready", argv)
+        sys.exit(0)
+    die(f"unsupported pr command {command!r}")
+
+if mode != "api":
+    die(f"unsupported command {mode!r}")
+
+method = "GET"
+path = None
+body = None
+raw = False
+jq = None
+i = 0
+while i < len(argv):
+    arg = argv[i]
+    if arg == "--jq":
+        jq = argv[i + 1]
+        i += 2
+    elif arg in ("-X", "--method"):
+        method = argv[i + 1].upper()
+        i += 2
+    elif arg == "-H":
+        raw = "vnd.github.raw" in argv[i + 1]
+        i += 2
+    elif arg == "--input":
+        body = json.loads(pathlib.Path(argv[i + 1]).read_text())
+        i += 2
+    elif arg.startswith("-"):
+        i += 1
+    else:
+        path = path or arg
+        i += 1
+
+if path is None:
+    die("no API path")
+
+contents = re.fullmatch(r"repos/[^/]+/[^/]+/contents/([^?]+)(?:\?ref=.*)?", path)
+if contents:
+    target = state / pathlib.Path(contents.group(1)).name
+    if method == "PUT":
+        text = base64.b64decode(body["content"]).decode("utf-8")
+        target.write_text(text, encoding="utf-8")
+        found = re.search(r"^minecheck\.version[ \t]*=[ \t]*(\S+)[ \t]*$", text, re.M)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "call": "version write",
+                "version": found.group(1) if found else None,
+                "token": os.environ.get("GH_TOKEN"),
+            }) + "\n")
+        sys.stdout.write('{"commit": {"sha": "commit-new"}}\n')
+        sys.exit(0)
+    if method != "GET":
+        die(f"nothing handles {method} {path}")
+    data = target.read_bytes()
+    if raw:
+        sys.stdout.write(data.decode("utf-8"))
+        sys.exit(0)
+    emit(json.dumps({
+        "sha": hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest(),
+        "content": base64.b64encode(data).decode(),
+        "encoding": "base64",
+    }), jq)
+    sys.exit(0)
+
+die(f"nothing handles {method} {path}")
+STUB
+
+cat > "$work/bin/git" <<'STUB'
+#!/usr/bin/env bash
+# The read-only git questions the prepare step asks, answered without a repository: the development
+# branch exists, `v4.0.1` is the last release, the tag for the planned version does not exist, and
+# the branch has commits since that release.
+case "$*" in
+  *--exit-code*--tags*) exit 1 ;;
+  *--exit-code*--heads*) exit 0 ;;
+  *for-each-ref*) echo "v4.0.1"; exit 0 ;;
+  log\ --oneline*) echo "abc1234 Add the thing"; exit 0 ;;
+  *ls-remote*) printf 'base-sha\trefs/heads/development\n'; exit 0 ;;
+esac
+exit 0
+STUB
+chmod +x "$work/bin/gh" "$work/bin/git"
+
+cp /tmp/plan.json "$state/plan-before.json" 2> /dev/null || true
+out=$(cd "$work" && env \
+  REPO=acme/widget \
+  BUMP=major \
+  DRY_RUN=false \
+  GH_TOKEN=stub-default-token \
+  APP_TOKEN=stub-app-token \
+  FAKE_STATE="$state" \
+  PATH="$work/bin:$PATH" \
+  python3 "$prepare" 2>&1)
+status=$?
+printf '%s\n' "$out"
+
+if (( status != 0 )); then
+  echo "::error::the prepare step exited $status; a major bump of v4.0.1 with the tree declaring 6.0.0 should release 5.0.0" >&2
+  exit 1
+fi
+
+python3 - "$state" "$work/out.log" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+state = pathlib.Path(sys.argv[1])
+problems = []
+
+calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines() if line.strip()]
+writes = [call for call in calls if call["call"] == "version write"]
+versions = [write["version"] for write in writes]
+if versions != ["5.0.0"]:
+    problems.append(
+        f"version writes were {versions}, expected ['5.0.0']: the bump comes from the v4.0.1 tag, "
+        "not from the 6.0.0 the tree happens to declare"
+    )
+for write in writes:
+    if write["token"] != "stub-app-token":
+        problems.append(
+            f"the version write used token {write['token']!r}; only the app token bypasses the "
+            "PR-only rule on the branch"
+        )
+
+text = (state / "gradle.properties").read_text()
+found = re.search(r"^minecheck\.version[ \t]*=[ \t]*(\S+)[ \t]*$", text, re.M)
+final = found.group(1) if found else None
+if final != "5.0.0":
+    problems.append(f"the branch ends at version {final!r}, not the 5.0.0 a major bump of v4.0.1 releases")
+
+creates = [call for call in calls if call["call"] == "pr create"]
+if len(creates) != 1:
+    problems.append(f"opened {len(creates)} promotion pull requests, expected 1")
+elif "--draft" not in creates[0]["args"]:
+    problems.append(
+        "the promotion was not opened as a draft, so marking it ready cannot be what starts its suite"
+    )
+
+readies = [call for call in calls if call["call"] == "pr ready"]
+if len(readies) != 1:
+    problems.append(f"marked the promotion ready {len(readies)} time(s), expected once")
+elif readies[0]["token"] != "stub-app-token":
+    problems.append(
+        f"`pr ready` used token {readies[0]['token']!r}; a default-token event starts no run, "
+        "which is what left the promotion with no checks"
+    )
+elif "--undo" in readies[0]["args"]:
+    problems.append("`pr ready` was called with --undo; a fresh draft is already a draft")
+
+plan = json.loads(pathlib.Path("/tmp/plan.json").read_text())
+for field, want in (("version", "5.0.0"), ("tag", "v5.0.0"), ("current", "4.0.1")):
+    if plan.get(field) != want:
+        problems.append(f"plan {field} is {plan.get(field)!r}, expected {want!r}")
+
+if problems:
+    for problem in problems:
+        print(f"::error::{problem}")
+    sys.exit(1)
+print("bump ok: v4.0.1 + major = 5.0.0, promotion opened as a draft and marked ready by the app")
+PY

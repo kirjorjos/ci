@@ -60,5 +60,8 @@ jobs:
       - name: Wait for the promotion's checks before the release merges
         run: bash mc-mods-stonecutter/tests/release-promotion.sh
 
+      - name: Bump from the last tag and start the promotion's suite
+        run: bash mc-mods-stonecutter/tests/release-bump.sh
+
       - name: Match every reported check name a ruleset can require
         run: bash .github/tests/ruleset-contexts.sh

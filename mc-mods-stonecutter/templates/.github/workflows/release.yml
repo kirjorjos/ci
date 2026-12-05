@@ -251,6 +251,11 @@ jobs:
               return tags[0] if tags else None
 
 
+          def tag_version(tag):
+              match = re.fullmatch(r"v(\d+\.\d+\.\d+)", tag or "")
+              return match.group(1) if match else None
+
+
           def commits_since():
               tag = last_tag()
               revision_range = f"{tag}..origin/{DEV}" if tag else f"origin/{DEV}"
@@ -323,10 +328,22 @@ jobs:
               current = project_version(DEV)
               if not current:
                   errors.append(f"{DEV}: could not read minecheck.version from {VERSIONS_FILE}")
-              version = bumped(current, BUMP) if current else None
-              notes = changelog_notes(DEV) if current else None
-              if current and not notes:
+              # The number a release increments is the one the last tag published, not the one the
+              # tree declares. `development` carries the release in flight already incremented (it
+              # said 5.0.0 after v4.0.1 shipped), so bumping the declared number released 6.0.0 from
+              # a tree whose notes were written for 5.0.0.
+              published = tag_version(last_tag())
+              if not published:
+                  errors.append(f"{DEV}: no v<version> tag to bump from; a release follows the tag before it")
+              version = bumped(published, BUMP) if published else None
+              notes = changelog_notes(DEV) if published else None
+              if published and not notes:
                   errors.append(f"{DEV}: CHANGELOG.md has no pending release notes")
+              if current and version and current != version:
+                  print(
+                      f"::notice::{DEV} declares {current}; this release is {version}, and the "
+                      "bump commit sets the tree to the released version"
+                  )
               tag = f"v{version}" if version else None
               if tag and tag_exists(tag):
                   errors.append(f"{tag}: tag already exists")
@@ -338,7 +355,7 @@ jobs:
 
               means = {
                   "version": version,
-                  "current": current,
+                  "current": published,
                   "tag": tag,
                   "notes": notes,
                   "commits": commits_since(),
@@ -346,7 +363,7 @@ jobs:
               }
 
               if DRY:
-                  print(f"would release v{version} (from {current}) and open {DEV} -> {MAIN}")
+                  print(f"would release v{version} (from {published}) and open {DEV} -> {MAIN}")
                   with open("/tmp/plan.json", "w", encoding="utf-8") as handle:
                       json.dump(means, handle)
                   return 0
@@ -361,14 +378,31 @@ jobs:
                   handle.write(body)
               number = open_pr()
               if number:
-                  gh("pr", "edit", str(number), "--repo", REPO, "--body-file", "/tmp/pr-body.md")
+                  gh(
+                      "pr", "edit", str(number), "--repo", REPO,
+                      "--title", f"Release v{version}", "--body-file", "/tmp/pr-body.md",
+                  )
               else:
                   created = gh(
                       "pr", "create", "--repo", REPO, "--base", MAIN, "--head", DEV,
                       "--title", f"Release v{version}", "--body-file", "/tmp/pr-body.md",
-                      "--label", "release",
+                      "--label", "release", "--draft",
                   ).stdout.strip()
                   number = int(created.rstrip("/").split("/")[-1])
+              # Not one workflow run starts for a pull request the default token opened, so the
+              # promotion arrived with no checks at all and the release job's wait ran out on a
+              # promotion nothing had validated. The promotion has to stay authored by
+              # `github-actions[bot]` (the rule on `main`), so the app cannot open it: it fires
+              # `ready_for_review` instead, the one event the promotion's validation answers that
+              # needs no new commit.
+              state = gh_json(
+                  "pr", "view", str(number), "--repo", REPO, "--json", "isDraft"
+              )
+              if state["isDraft"]:
+                  gh_app("pr", "ready", str(number), "--repo", REPO)
+              else:
+                  gh_app("pr", "ready", str(number), "--repo", REPO, "--undo")
+                  gh_app("pr", "ready", str(number), "--repo", REPO)
               means["pr"] = number
               # The bump is carried by a PR that outlives this run, so a failure later in this job
               # must not undo it.
@@ -382,7 +416,7 @@ jobs:
               if summary:
                   with open(summary, "a", encoding="utf-8") as handle:
                       handle.write("| Current | Next | Promotion |\n|---|---|---|\n")
-                      handle.write(f"| {current} | {version} | #{number} |\n")
+                      handle.write(f"| {published} | {version} | #{number} |\n")
               return 0
 
 
