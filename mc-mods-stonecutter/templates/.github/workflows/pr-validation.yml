@@ -40,12 +40,13 @@ jobs:
   # the only run whose checks attach to the PR head.
   slot:
     name: Wait for the slot
-    # A `*/main` promotion never reaches the shared CI (its dispatcher resolves no types for one),
-    # so there is no rules check to wait for and no queue to take a place in - but it *is* the last
-    # chance to run the whole tree before a release publishes from it, so only the slot is skipped
-    # and `ci` below runs for it.
+    # A promotion (`main` here, `<mc>/main` on a version line) never reaches the shared CI (its
+    # dispatcher resolves no types for one), so there is no rules check to wait for and no queue to
+    # take a place in - but it *is* the last chance to run the whole tree before a release publishes
+    # from it, so only the slot is skipped and `ci` below runs for it.
     if: >-
       github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref != 'main' &&
       !endsWith(github.event.pull_request.base.ref, '/main')
     runs-on: ubuntu-22.04
     permissions:
@@ -205,7 +206,9 @@ jobs:
     # other target has to have taken one.
     if: >-
       always() &&
-      (needs.slot.result == 'success' || endsWith(github.event.pull_request.base.ref, '/main'))
+      (needs.slot.result == 'success' ||
+       github.event.pull_request.base.ref == 'main' ||
+       endsWith(github.event.pull_request.base.ref, '/main'))
     uses: kirjorjos/ci/.github/workflows/type-node-matrix.yml@mc-mods-stonecutter/v1
     with:
       checkout_ref: refs/pull/${{ github.event.pull_request.number }}/head
@@ -268,7 +271,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "slot=${{ needs.slot.result }} ci=${{ needs.ci.result }} base=$BASE"
-          if [[ "$BASE" == */main ]]; then
+          if [[ "$BASE" == */main || "$BASE" == "main" ]]; then
             # Nothing to merge a promotion on but the suite: the rules type does not judge one (the
             # dispatcher resolves no type for a `*/main` target) and the release job owns the three
             # facts that make it legitimate. What a promotion adds is the full tree before a publish.
