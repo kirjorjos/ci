@@ -500,6 +500,14 @@ def take(mc: str, kind: str, spec: dict, minutes: int = 90) -> int:
         state, _ = Line(mc).read()
         queue = ordered(state.get("entries", []), now())
         position = next((i + 1 for i, e in enumerate(queue) if str(e.get("pr")) == str(spec["pr"])), None)
+        if position is None:
+            # Another writer can take this entry away while this one waits: a reconcile that
+            # reclaims a holder whose run died removes its entry, and a release empties the
+            # queue. The loop enqueued once, before it started, so from then on it waited for a
+            # place it no longer had - "not in the queue; slot held by nobody" until the lease
+            # ran out. Queue it again; `enqueue` collapses this pull request's entry and does not
+            # re-queue work that already holds the slot, so repeating it is free.
+            enqueue(kind, mc, spec)
         holder = state.get("holder") or {}
         log(
             f"{mc}: waiting"
