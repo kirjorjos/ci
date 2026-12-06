@@ -2,8 +2,13 @@
 #
 # The release loop for a single tree: one `development`, one `main`, one mod version. A dispatch
 # bumps `minecheck.version` in `gradle.properties`, opens the `development` -> `main` promotion,
-# waits for the promotion's full-tree suite, merges it, tags `v<version>`, builds every node and
-# publishes the staged jars with the release.
+# waits for the promotion's full-tree suite and merges it. Then one job per node in the tree builds
+# and stages that node's two jars, and the last job - the one behind the `release` environment's
+# approval - checks the staged set against `versions.json`, tags `v<version>` and publishes it.
+#
+# Packaging is a matrix rather than one build on purpose: a whole-tree build configures all 93
+# Unimined projects before its first task (96 minutes, and it ran out of heap at 2 GiB), while the
+# name of a single node keeps settings' scoping to that node.
 #
 # There is no per-Minecraft loop here on purpose: the tree builds all of them from one commit, so a
 # release is one version across every node and `versions.json` is the list of what has to be staged.
@@ -491,21 +496,19 @@ jobs:
           PY
           echo "plan=$(jq -c . /tmp/plan.json)" >> "$GITHUB_OUTPUT"
 
-  release:
-    name: Merge, tag, publish
+  # The promotion is the only thing a release does to `development` -> `main`, so it keeps its own
+  # job: everything after it reads the merged `main`.
+  merge:
+    name: Validate and merge the promotion
     needs: prepare
     if: inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    environment: release
     permissions:
       contents: write
       pull-requests: write
-      issues: write
-      packages: write
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GITHUB_ACTOR: ${{ github.actor }}
       GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - name: Checkout
@@ -522,47 +525,6 @@ jobs:
           echo "version=$(jq -r .version <<<"$PLAN")" >> "$GITHUB_OUTPUT"
           echo "pr=$(jq -r '.pr // ""' <<<"$PLAN")" >> "$GITHUB_OUTPUT"
           echo "tag=$(jq -r .tag <<<"$PLAN")" >> "$GITHUB_OUTPUT"
-
-      # Gradle needs a JVM it supports, and the runner's default is whatever the image ships. The
-      # tree states its own JDK in `.github/metadata.json`, the same field the node matrix builds
-      # with.
-      - name: Read the JDK
-        id: jdk
-        run: |
-          set -euo pipefail
-          echo "jdk=$(jq -r '.build.jdk // 17' .github/metadata.json)" >> "$GITHUB_OUTPUT"
-
-      # Unimined asks Gradle for a Java 8 *toolchain* while it configures the legacy loader modules,
-      # so every old node provisions one from foojay at configuration time - the one network call a
-      # release cannot survive. Installed here and named to Gradle, the query finds it locally.
-      - name: Set up the legacy build JDK
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "8"
-
-      - name: Keep the legacy JDK's home
-        run: |
-          set -euo pipefail
-          echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-
-      - name: Set up JDK ${{ steps.jdk.outputs.jdk }}
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: ${{ steps.jdk.outputs.jdk }}
-
-      - name: Register the legacy JDK with Gradle
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.gradle"
-          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
-
-      - name: Configure git
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Mint an app token
         id: app
@@ -629,26 +591,202 @@ jobs:
           gh pr merge "$PR" --repo "$REPO" --merge --delete-branch=false
           echo "merged promotion PR #$PR"
 
-      - name: Build, verify and tag
+  nodes:
+    name: List the nodes to package
+    needs: prepare
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      # Every node in `versions.json` ships two jars: the remapped one a game loads, and its
+      # `-deobf` twin. The matrix is read from the tree rather than spelled out here, so a ported
+      # node is either packaged or fails its job - there is no list to forget to update.
+      - name: Read the tree
+        id: list
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+
+          nodes = [
+              entry.split(":")
+              for entry in json.load(open("versions.json"))["versions"]
+              if entry.count(":") == 2
+          ]
+          print(
+              "matrix="
+              + json.dumps({"include": [{"node": node[0], "mc": node[1]} for node in nodes]})
+          )
+          PY
+
+  jars:
+    name: Package ${{ matrix.node }}
+    needs: [merge, nodes]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      # One red node is a red release, but the rest of the matrix still has to report: a cancelled
+      # sibling hides whether another node's jar was going to be missing too.
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.nodes.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      # Gradle needs a JVM it supports, and the runner's default is whatever the image ships. The
+      # tree states its own JDK in `.github/metadata.json`, the same field the node matrix builds
+      # with.
+      - name: Read the JDK
+        id: jdk
+        run: |
+          set -euo pipefail
+          echo "jdk=$(jq -r '.build.jdk // 17' .github/metadata.json)" >> "$GITHUB_OUTPUT"
+
+      # Unimined asks Gradle for a Java 8 *toolchain* while it configures the legacy loader modules,
+      # so every old node provisions one from foojay at configuration time - the one network call a
+      # release cannot survive. Installed here and named to Gradle, the query finds it locally.
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: |
+          set -euo pipefail
+          echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ steps.jdk.outputs.jdk }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.jdk.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      # One node per job. A single job building the whole tree configured all 93 Unimined projects
+      # before its first task and took the release down at `:1.19.3-forge`, out of heap; the name of
+      # one node keeps settings' scoping to that node, so this configures one Minecraft and remaps
+      # it.
+      - name: Build the node's jars
+        env:
+          NODE: ${{ matrix.node }}
+          MC: ${{ matrix.mc }}
+        run: |
+          set -euo pipefail
+          ./gradlew ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
+            -Pminecraft_version="$MC" \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      # The release name is the contract: `MineCheck-<loader>-<mc>-<version>`, which is what the
+      # node's own `archivesName` and `.github/metadata.json`'s name format already spell. Staging
+      # the two names here is what lets the publishing job compare its expected list against
+      # reality instead of trusting whatever the build happened to leave in `build/libs`.
+      - name: Stage the release names
+        env:
+          NODE: ${{ matrix.node }}
+          MC: ${{ matrix.mc }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^minecheck\.version[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' gradle.properties | head -1)"
+          base="MineCheck-${NODE##*-}-${MC}-${version}"
+          mkdir -p dist
+          for suffix in .jar -deobf.jar; do
+            found="$(find . -name "${base}${suffix}" -not -path './.gradle/*' -not -path './dist/*' -print -quit)"
+            if [[ -z "$found" ]]; then
+              echo "::error::${NODE} produced no ${base}${suffix}; the release cannot ship a node whose jar this build never wrote"
+              find "versions/$NODE/build/libs" -maxdepth 1 -name '*.jar' -printf '  saw %f\n' 2> /dev/null || true
+              exit 1
+            fi
+            cp "$found" "dist/${base}${suffix}"
+          done
+          ls -l dist
+
+      - name: Keep the node's jars
+        uses: actions/upload-artifact@v4
+        with:
+          name: jars-${{ matrix.node }}
+          path: dist/*.jar
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    name: Tag and publish
+    needs: [prepare, merge, nodes, jars]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # The one place a release publishes from, and the one approval it asks for: the merge above is
+    # automatic once the promotion's gate is green, the tag and the assets are not.
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Read the plan
+        id: plan
+        env:
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          set -euo pipefail
+          echo "version=$(jq -r .version <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+          echo "tag=$(jq -r .tag <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+
+      - name: Configure git
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # One node per artifact, merged into the single directory the release reads. Every node's job
+      # must have run for this job to start at all, so a directory that is short of a jar means the
+      # name check below has something to say.
+      - name: Collect the node jars
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jars-*
+          path: build/artifacts
+          merge-multiple: true
+
+      - name: Verify and tag
         env:
           VERSION: ${{ steps.plan.outputs.version }}
         run: |
           set -euo pipefail
-          git fetch --force --prune --tags origin
-          git switch --force-create "release-v$VERSION" "origin/main"
           DECLARED="$(sed -n 's/^minecheck\.version[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' gradle.properties | head -1)"
           if [[ "$DECLARED" != "$VERSION" ]]; then
             echo "::error::main declares version ${DECLARED:-none} after promotion, not $VERSION; nothing was tagged or published"
             exit 1
           fi
-
-          # The whole tree, not one node: every node's Unimined project is configured before the
-          # first task runs. 2 GiB ran out while configuring `:1.19.3-forge` and took the release
-          # down with "Java heap space" after forty minutes; 6 GiB is what a node suite already
-          # builds in on these runners.
-          ./gradlew buildAll collectArtifacts --no-daemon --console=plain \
-            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
-            -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
           # Exactly the jars this release should ship, named by the product's own metadata: every
           # node in versions.json, every variant the metadata lists. A staged set that is missing
@@ -767,9 +905,15 @@ jobs:
             esac
           done
 
-          # GitHub Packages carries the same jars under their Maven coordinates.
-          # `publish` configures the same whole tree the build above does, so it needs the same
-          # heap: 2 GiB would fail it the same way.
-          ./gradlew publish --no-daemon --console=plain \
-            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
-            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+          # GitHub Packages carries the same jars under their Maven coordinates, where the tree
+          # registers publishing at all: the 3.x root kept `publish` in build.gradle.kts, and this
+          # tree's root script is stonecutter.gradle.kts, which never evaluates that file. Ask for
+          # the task rather than fail a tagged release on one the tree does not have, so a tree that
+          # adds publishing gets it back with no edit here.
+          if ./gradlew -q help --task publish > /dev/null 2>&1; then
+            ./gradlew publish --no-daemon --console=plain \
+              -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+              -Dorg.gradle.worker.jvmargs="-Xmx2g"
+          else
+            echo "::notice::$REPO registers no publish task; GitHub Packages is skipped"
+          fi
