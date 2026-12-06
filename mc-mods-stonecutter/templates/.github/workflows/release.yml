@@ -687,18 +687,42 @@ jobs:
       # before its first task and took the release down at `:1.19.3-forge`, out of heap; the name of
       # one node keeps settings' scoping to that node, so this configures one Minecraft and remaps
       # it.
+      # No `-Pminecraft_version`: that property is the *line's* modules' Minecraft, and a node
+      # names its own through Stonecutter. Passing the node's version made `:fabric-mod` try to
+      # resolve `yarn:1.8.9+build.8` and fail every matrix leg but the 1.21.4 line's.
+      #
+      # Three attempts, because twenty of these run at once: the two failures of the first matrix
+      # were both `Plugin [id: 'org.gradle.toolchains.foojay-resolver-convention'] was not found`
+      # on a run where ninety other legs resolved it, and every one of those needs a rerun by hand.
+      # Only a failure that reads like a missing dependency or a closed connection is retried; a
+      # compile error or a bad script fails the leg on its first attempt.
       - name: Build the node's jars
         env:
           NODE: ${{ matrix.node }}
           MC: ${{ matrix.mc }}
         run: |
-          set -euo pipefail
-          # No `-Pminecraft_version`: that property is the *line's* modules' Minecraft, and a node
-          # names its own through Stonecutter. Passing the node's version made `:fabric-mod` try to
-          # resolve `yarn:1.8.9+build.8` and fail every matrix leg but the 1.21.4 line's.
-          ./gradlew ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
-            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
-            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+          set -uo pipefail
+          log="$(mktemp)"
+          for attempt in 1 2 3; do
+            ./gradlew ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
+              -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+              -Dorg.gradle.worker.jvmargs="-Xmx2g" > "$log" 2>&1
+            status=$?
+            cat "$log"
+            if (( status == 0 )); then
+              exit 0
+            fi
+            if (( attempt == 3 )); then
+              echo "::error::${NODE}: the jar build failed three times"
+              exit "$status"
+            fi
+            if grep -qE "Could not (find|resolve|GET|HEAD|download|open)|Read timed out|Connection (reset|refused)|not found in any of the following sources|Remote host terminated|Protocol family unavailable|502 Bad Gateway|503 Service" "$log"; then
+              echo "::warning::${NODE}: attempt $attempt could not reach a dependency or plugin repository; retrying"
+              sleep $(( attempt * 20 ))
+              continue
+            fi
+            exit "$status"
+          done
 
       # The release name is the contract: `MineCheck-<loader>-<mc>-<version>`, which is what the
       # node's own `archivesName` and `.github/metadata.json`'s name format already spell. Staging
