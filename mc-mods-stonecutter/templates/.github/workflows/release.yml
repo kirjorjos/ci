@@ -153,6 +153,14 @@ jobs:
               ).returncode == 0
 
 
+          def release_exists(tag):
+              # A tag with a release is a finished release; a tag without one is a run that pushed
+              # its tag and then died publishing (the 5.0.0 release did, on an upload rate limit).
+              return gh(
+                  "release", "view", tag, "--repo", REPO, "--json", "tagName", check=False
+              ).returncode == 0
+
+
           def remote_file(ref, path):
               result = gh(
                   "api", f"repos/{REPO}/contents/{path}?ref={ref}",
@@ -369,8 +377,14 @@ jobs:
                       "bump commit sets the tree to the released version"
                   )
               tag = f"v{version}" if version else None
-              if tag and tag_exists(tag):
-                  errors.append(f"{tag}: tag already exists")
+              tagged = bool(tag) and tag_exists(tag)
+              if tagged and release_exists(tag):
+                  errors.append(f"{tag}: the tag and its release already exist")
+              elif tagged:
+                  print(
+                      f"::notice::{tag} is tagged with no release yet; this dispatch only has to "
+                      "publish it"
+                  )
 
               if errors:
                   for message in errors:
@@ -400,8 +414,8 @@ jobs:
               existing = open_pr()
               if existing is None and project_version(MAIN) == version:
                   print(
-                      f"::notice::{MAIN} already declares {version} and {tag} is not tagged yet; "
-                      "nothing to promote, resuming the release"
+                      f"::notice::{MAIN} already declares {version}; nothing to promote, "
+                      "resuming the release"
                   )
                   with open("/tmp/plan.json", "w", encoding="utf-8") as handle:
                       json.dump(means, handle)
@@ -858,9 +872,13 @@ jobs:
           find build/artifacts -maxdepth 1 -type f -name '*.jar' -print0 \
             | sort -z | xargs -0 sha256sum > build/artifacts/SHA256SUMS.txt
 
-          git tag "v$VERSION"
-          git push origin "refs/tags/v$VERSION"
-          echo "tagged v$VERSION"
+          if git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
+            echo "::notice::v$VERSION is already tagged; this run only has to publish it"
+          else
+            git tag "v$VERSION"
+            git push origin "refs/tags/v$VERSION"
+            echo "tagged v$VERSION"
+          fi
 
       - name: Publish the release
         env:
@@ -926,8 +944,39 @@ jobs:
           for target in "${TARGETS[@]}"; do
             case "$target" in
               gh)
-                gh release create "$TAG" --repo "$REPO" --verify-tag \
-                  --title "MineCheck $VERSION" --notes-file /tmp/release-notes.md "${ASSETS[@]}"
+                # One upload per asset, not one call carrying all of them: about 190 jars is ~190
+                # content-creating requests, and GitHub's secondary limit answers the tail of that
+                # burst with a 403. The 5.0.0 release created its tag and then lost the release
+                # object halfway through the assets that way. Drafted, paced and retried, it goes
+                # through, and nothing is published until every jar is attached.
+                if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+                  echo "::notice::$TAG already has a release; attaching this run's assets to it"
+                else
+                  gh release create "$TAG" --repo "$REPO" --verify-tag --draft \
+                    --title "MineCheck $VERSION" --notes-file /tmp/release-notes.md
+                fi
+                uploaded=0
+                for asset in "${ASSETS[@]}"; do
+                  for attempt in 1 2 3 4 5; do
+                    if gh release upload "$TAG" "$asset" --repo "$REPO" --clobber; then
+                      break
+                    fi
+                    if (( attempt == 5 )); then
+                      echo "::error::could not attach $(basename "$asset") after five attempts"
+                      exit 1
+                    fi
+                    echo "::warning::retrying $(basename "$asset") after attempt $attempt"
+                    sleep $(( attempt * 20 ))
+                  done
+                  uploaded=$(( uploaded + 1 ))
+                  if (( uploaded % 20 == 0 )); then
+                    echo "attached $uploaded of ${#ASSETS[@]}"
+                    sleep 20
+                  fi
+                  sleep 1
+                done
+                gh release edit "$TAG" --repo "$REPO" --draft=false
+                echo "published $TAG with $uploaded asset(s)"
                 ;;
               *)
                 # Deliberately fatal: a typo in the registry must not silently publish nowhere.

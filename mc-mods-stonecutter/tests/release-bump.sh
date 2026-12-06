@@ -118,6 +118,13 @@ if mode == "run":
     sys.stdout.write("[]\n")
     sys.exit(0)
 
+if mode == "release":
+    # Whether the tag already has a release, which is what tells a re-dispatch that the release
+    # is done rather than half-published.
+    if argv and argv[0] == "view":
+        sys.exit(0 if os.environ.get("FAKE_RELEASE_EXISTS") == "1" else 1)
+    die(f"unsupported release command {argv[:1]}")
+
 if mode == "pr":
     command = argv[0] if argv else ""
     if command == "list":
@@ -210,7 +217,7 @@ cat > "$work/bin/git" <<'STUB'
 # branch exists, `v4.0.1` is the last release, the tag for the planned version does not exist, and
 # the branch has commits since that release.
 case "$*" in
-  *--exit-code*--tags*) exit 1 ;;
+  *--exit-code*--tags*) [ "${FAKE_TAG_EXISTS:-0}" = 1 ] && exit 0 || exit 1 ;;
   *--exit-code*--heads*) exit 0 ;;
   *for-each-ref*) echo "v4.0.1"; exit 0 ;;
   log\ --oneline*) echo "abc1234 Add the thing"; exit 0 ;;
@@ -403,4 +410,53 @@ if problems:
         print(f"::error::{problem}")
     sys.exit(1)
 print("resume ok: a release that stopped before its tag goes straight on to build, tag and publish")
+PY
+
+# A release that pushed its tag and then died publishing (the 5.0.0 release did, on an upload rate
+# limit) leaves the tag with no release. Dispatching again must resume publishing rather than stop
+# on "tag already exists" - otherwise the only way forward is deleting a tag by hand.
+: > "$state/calls.jsonl"
+rm -f /tmp/plan.json
+out=$(cd "$work" && env \
+  REPO=acme/widget \
+  BUMP=major \
+  DRY_RUN=false \
+  GH_TOKEN=stub-default-token \
+  APP_TOKEN=stub-app-token \
+  FAKE_STATE="$state" \
+  FAKE_PR_LIST='[]' \
+  FAKE_TAG_EXISTS=1 \
+  FAKE_RELEASE_EXISTS=0 \
+  PATH="$work/bin:$PATH" \
+  python3 "$prepare" 2>&1)
+status=$?
+printf '%s\n' "$out"
+if (( status != 0 )); then
+  echo "::error::a dispatch onto a tag with no release exited $status" >&2
+  exit 1
+fi
+
+python3 - "$state" <<'PY'
+import json
+import pathlib
+import sys
+
+state = pathlib.Path(sys.argv[1])
+problems = []
+
+calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines() if line.strip()]
+if [call for call in calls if call["call"] == "pr create"]:
+    problems.append("opened a promotion for a version main already carries")
+if [call for call in calls if call["call"] == "version write"]:
+    problems.append("wrote the version again on a release that is already tagged")
+
+plan = json.loads(pathlib.Path("/tmp/plan.json").read_text())
+if plan.get("version") != "5.0.0" or plan.get("tag") != "v5.0.0":
+    problems.append(f"plan is {plan.get('version')!r}/{plan.get('tag')!r}, expected 5.0.0/v5.0.0")
+
+if problems:
+    for problem in problems:
+        print(f"::error::{problem}")
+    sys.exit(1)
+print("tagged ok: a tag with no release resumes publishing instead of colliding")
 PY
