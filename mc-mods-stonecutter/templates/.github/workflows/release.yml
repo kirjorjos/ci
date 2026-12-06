@@ -704,10 +704,12 @@ jobs:
           set -uo pipefail
           log="$(mktemp)"
           for attempt in 1 2 3; do
+            # `|| status=$?`, not a bare call: the runner starts this script with `bash -e`, so a
+            # failing Gradle exited the step before the retry could look at why it failed.
+            status=0
             ./gradlew ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
               -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
-              -Dorg.gradle.worker.jvmargs="-Xmx2g" > "$log" 2>&1
-            status=$?
+              -Dorg.gradle.worker.jvmargs="-Xmx2g" > "$log" 2>&1 || status=$?
             cat "$log"
             if (( status == 0 )); then
               exit 0
