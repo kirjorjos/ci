@@ -8,6 +8,9 @@
 #    checks and the release job's wait gave up on a promotion nothing had validated. The promotion
 #    must stay authored by `github-actions[bot]` (the rule on `main`), so the app token marks the
 #    draft ready instead: `ready_for_review` is the event the promotion's validation answers.
+# 3. A run that merged the promotion and then failed before tagging (the 5.0.0 release died in the
+#    whole-tree build) leaves `main` declaring the version with no tag. Dispatching again has
+#    nothing to promote, so the release resumes at the build rather than opening an empty PR.
 #
 # The step is extracted from release.yml rather than copied. `gh` and `git` are stubs: the contents
 # API is a file in the state directory, and every pull request call is logged with the token it used.
@@ -345,4 +348,59 @@ if problems:
         print(f"::error::{problem}")
     sys.exit(1)
 print("re-dispatch ok: the running suite is left alone and the promotion is retitled")
+PY
+
+# A run that merged the promotion and died before tagging leaves `main` declaring the version with
+# no tag. Dispatching again then has nothing to promote: a fresh `development` -> `main` pull
+# request would carry a tree `main` already has and start a two-hour matrix over no change. The
+# release resumes at the build instead, so no promotion and no version write may happen.
+printf 'minecheck.version=5.0.0\n' > "$state/gradle.properties"
+: > "$state/calls.jsonl"
+rm -f /tmp/plan.json
+out=$(cd "$work" && env \
+  REPO=acme/widget \
+  BUMP=major \
+  DRY_RUN=false \
+  GH_TOKEN=stub-default-token \
+  APP_TOKEN=stub-app-token \
+  FAKE_STATE="$state" \
+  FAKE_PR_LIST='[]' \
+  PATH="$work/bin:$PATH" \
+  python3 "$prepare" 2>&1)
+status=$?
+printf '%s\n' "$out"
+if (( status != 0 )); then
+  echo "::error::a dispatch onto a main that already declares the version exited $status" >&2
+  exit 1
+fi
+
+python3 - "$state" <<'PY'
+import json
+import pathlib
+import sys
+
+state = pathlib.Path(sys.argv[1])
+problems = []
+
+calls = [json.loads(line) for line in (state / "calls.jsonl").read_text().splitlines() if line.strip()]
+if [call for call in calls if call["call"] == "pr create"]:
+    problems.append(
+        "opened a promotion for a release `main` already carries; that promotion changes nothing "
+        "and its matrix runs for two hours over an empty diff"
+    )
+if [call for call in calls if call["call"] == "version write"]:
+    problems.append("wrote the version again on a release whose promotion already merged")
+
+plan = json.loads(pathlib.Path("/tmp/plan.json").read_text())
+if plan.get("pr") is not None:
+    problems.append(f"plan carries promotion {plan.get('pr')!r}; a resumed release has none")
+for field, want in (("version", "5.0.0"), ("tag", "v5.0.0")):
+    if plan.get(field) != want:
+        problems.append(f"plan {field} is {plan.get(field)!r}, expected {want!r}")
+
+if problems:
+    for problem in problems:
+        print(f"::error::{problem}")
+    sys.exit(1)
+print("resume ok: a release that stopped before its tag goes straight on to build, tag and publish")
 PY

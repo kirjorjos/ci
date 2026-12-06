@@ -7,6 +7,10 @@
 #
 # There is no per-Minecraft loop here on purpose: the tree builds all of them from one commit, so a
 # release is one version across every node and `versions.json` is the list of what has to be staged.
+#
+# A dispatch that finds `main` already declaring the version and its tag missing is the release
+# resuming after a run that merged the promotion and then failed: it skips the promotion, which
+# would carry nothing, and goes straight to building, tagging and publishing.
 name: Release
 
 on:
@@ -383,6 +387,26 @@ jobs:
                       json.dump(means, handle)
                   return 0
 
+              # A run can merge the promotion and die before tagging - this one did, on the
+              # whole-tree build running out of heap. `main` then already declares the version this
+              # dispatch publishes and the tag does not exist, so nothing is left to promote:
+              # `development` -> `main` would carry a tree `main` already has, and the release would
+              # spend a two-hour node matrix validating no change. Resume at the build instead.
+              existing = open_pr()
+              if existing is None and project_version(MAIN) == version:
+                  print(
+                      f"::notice::{MAIN} already declares {version} and {tag} is not tagged yet; "
+                      "nothing to promote, resuming the release"
+                  )
+                  with open("/tmp/plan.json", "w", encoding="utf-8") as handle:
+                      json.dump(means, handle)
+                  summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                  if summary:
+                      with open(summary, "a", encoding="utf-8") as handle:
+                          handle.write("| Current | Next | Promotion |\n|---|---|---|\n")
+                          handle.write(f"| {published} | {version} | already on {MAIN} |\n")
+                  return 0
+
               ensure_label("release")
               write_version(version)
               body = (
@@ -391,7 +415,7 @@ jobs:
               )
               with open("/tmp/pr-body.md", "w", encoding="utf-8") as handle:
                   handle.write(body)
-              number = open_pr()
+              number = existing
               if number:
                   gh(
                       "pr", "edit", str(number), "--repo", REPO,
@@ -496,7 +520,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "version=$(jq -r .version <<<"$PLAN")" >> "$GITHUB_OUTPUT"
-          echo "pr=$(jq -r .pr <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+          echo "pr=$(jq -r '.pr // ""' <<<"$PLAN")" >> "$GITHUB_OUTPUT"
           echo "tag=$(jq -r .tag <<<"$PLAN")" >> "$GITHUB_OUTPUT"
 
       # Gradle needs a JVM it supports, and the runner's default is whatever the image ships. The
@@ -555,6 +579,7 @@ jobs:
       # target and reports `Merge gate` once every node is green. Merge on that verdict, not on the
       # branch existing - a release must not publish from a promotion whose suite never finished.
       - name: Wait for the promotion's checks
+        if: steps.plan.outputs.pr != ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
@@ -590,6 +615,7 @@ jobs:
           echo "promotion PR #$PR: every check is green"
 
       - name: Merge the promotion PR
+        if: steps.plan.outputs.pr != ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
@@ -616,8 +642,12 @@ jobs:
             exit 1
           fi
 
+          # The whole tree, not one node: every node's Unimined project is configured before the
+          # first task runs. 2 GiB ran out while configuring `:1.19.3-forge` and took the release
+          # down with "Java heap space" after forty minutes; 6 GiB is what a node suite already
+          # builds in on these runners.
           ./gradlew buildAll collectArtifacts --no-daemon --console=plain \
-            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
           # Exactly the jars this release should ship, named by the product's own metadata: every
@@ -738,6 +768,8 @@ jobs:
           done
 
           # GitHub Packages carries the same jars under their Maven coordinates.
+          # `publish` configures the same whole tree the build above does, so it needs the same
+          # heap: 2 GiB would fail it the same way.
           ./gradlew publish --no-daemon --console=plain \
-            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
