@@ -693,8 +693,10 @@ jobs:
           MC: ${{ matrix.mc }}
         run: |
           set -euo pipefail
+          # No `-Pminecraft_version`: that property is the *line's* modules' Minecraft, and a node
+          # names its own through Stonecutter. Passing the node's version made `:fabric-mod` try to
+          # resolve `yarn:1.8.9+build.8` and fail every matrix leg but the 1.21.4 line's.
           ./gradlew ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
-            -Pminecraft_version="$MC" \
             -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
