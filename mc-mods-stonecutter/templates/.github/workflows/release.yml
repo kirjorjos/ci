@@ -843,6 +843,10 @@ jobs:
                   )
           PY
 
+          # Sorted on both sides: the expected names come out of `versions.json` ordered by
+          # Minecraft version and loader, the staged ones out of `find`. Comparing those two orders
+          # directly reported 157 missing jars on a release whose every artifact was correct.
+          sort -o /tmp/expected.txt /tmp/expected.txt
           find build/artifacts -maxdepth 1 -type f -name '*.jar' -printf '%f\n' | sort > /tmp/staged.txt
           if ! diff -u /tmp/expected.txt /tmp/staged.txt; then
             echo "::error::build/artifacts does not hold exactly the jars v$VERSION ships (expected on the left, staged on the right)"
