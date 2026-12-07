@@ -57,6 +57,11 @@ jobs:
           bash mc-mods-stonecutter/tests/pr-scope.sh
           bash mc-mods-stonecutter/tests/matrix-scope.sh
 
+      # The suite sweep decides its own nodes and tasks from what is in the tree, and both probes
+      # read the shared scripts tree plus a version's overlay.
+      - name: Decide a suite sweep's nodes and tasks
+        run: bash mc-mods-stonecutter/tests/node-suites-plan.sh
+
       - name: Wait for the promotion's checks before the release merges
         run: bash mc-mods-stonecutter/tests/release-promotion.sh
 

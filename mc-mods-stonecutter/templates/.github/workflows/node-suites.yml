@@ -82,17 +82,22 @@ jobs:
             esac
           done
 
-          # A node whose vendored tests tree has no script for the suite has no task for it either,
-          # so it is left out of the matrix rather than made to fail on a task that cannot exist.
+          # A script lives in one of two places: `tests/scripts` holds the ones every node runs,
+          # version- and loader-agnostic, and `versions/tests/<mc>/scripts` overrides a file for
+          # one Minecraft version that genuinely has different content to test. Neither tree is
+          # special, so probing both is what keeps one Minecraft version out of this probe.
+          # A node with a script in neither has no task for the suite, so it is left out of the
+          # matrix rather than made to fail on a task that cannot exist.
+          has_script() {
+            [[ -f "tests/scripts/$1" || -f "versions/tests/$mc/scripts/$1" ]]
+          }
           eligible=""
           for node in $chosen; do
             mc="${node%-*}"
-            tests="tests"
-            [[ "$mc" != "1.21.4" ]] && tests="versions/tests/$mc"
             case "$SUITES" in
               all) eligible+="$node " ;;
               checkpoint)
-                if [[ -f "$tests/scripts/checkpoint-client.lua" ]]; then
+                if has_script checkpoint-client.lua; then
                   eligible+="$node "
                 fi
                 ;;
@@ -202,18 +207,21 @@ jobs:
         run: |
           set -euo pipefail
           mc="${NODE%-*}"
-          tests="tests"
-          [[ "$mc" != "1.21.4" ]] && tests="versions/tests/$mc"
+          # The same two trees the plan probes, so a leg cannot run a suite the plan counted it in
+          # for and then find no such task.
+          has_script() {
+            [[ -f "tests/scripts/$1" || -f "versions/tests/$mc/scripts/$1" ]]
+          }
 
           tasks=()
           case "$SUITES" in
             all) tasks+=("test-$NODE") ;;
             checkpoint)
-              [[ -f "$tests/scripts/checkpoint-client.lua" ]] &&
+              has_script checkpoint-client.lua &&
                 tasks+=("test-$NODE-checkpoint")
-              [[ -f "$tests/scripts/checkpoint-server-client.lua" ]] &&
+              has_script checkpoint-server-client.lua &&
                 tasks+=("test-$NODE-checkpoint-server")
-              [[ -f "$tests/scripts/checkpoint-fail-client.lua" ]] &&
+              has_script checkpoint-fail-client.lua &&
                 tasks+=("test-$NODE-checkpoint-fail")
               ;;
           esac
