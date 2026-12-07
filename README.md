@@ -288,6 +288,20 @@ That is the whole difference from `mc-mods-version-branches/`, and it is confine
 | captures land in | `src/<loader>/mod/run/client/screenshots` | `versions/<node>/run/client/screenshots` |
 | baselines | `tests/baselines/<loader>/` | keyed version then loader: `versions/tests/<mc>/baselines/<loader>/`, and `tests/baselines/<loader>/` for the version the root project builds |
 
+A suite's scripts are shared the other way round, and either half can supply one. `tests/scripts/`
+holds one version- and loader-agnostic file per suite - the scripts every node runs, with the
+version and loader differences handled by the API rather than by a copy of the script - and a
+Minecraft version that genuinely has different content to test overrides just that file in
+`versions/tests/<mc>/scripts/`. The suite sweep (`node-suites.yml`) probes both trees and a leg
+prefers the overlay's copy, so moving a script into the shared tree keeps every node that ran it, and
+a version left with only an overlay still gets its own nodes. Nothing in the sweep names a
+Minecraft version: the version a repository's root project builds is simply a node whose suite comes
+from the shared tree.
+
+A consumer that would rather branch inside one script than split the file has the other route: a
+script can ask which game it is running on - `minecheck.minecraftVersion()` - and vary its assertions
+in place, with no per-version copy at all.
+
 The `node-matrix` type (`type-node-matrix.yml`) is that axis: it captures each node into
 `versions/<node>/run/client/screenshots`, compares against the base branch's baseline tree for that
 version and loader, uploads one artifact per node, and the merged `changed-baselines` manifest is
