@@ -5,6 +5,10 @@
 # so a shared action can never drift from the lines a consumer actually carries. `versions` overrides
 # that when a caller wants the list pinned in a workflow instead.
 #
+# A value in `NO_TEST_VERSIONS` (`docs`, `metadata`) is not a Minecraft version but a scope: it is the
+# answer for a change that touches no version at all, so it needs no branch, gets no `versions/<mc>`
+# label, and satisfies the field on its own.
+#
 # An issue naming a line that does not exist cannot be worked, so it is commented, closed and
 # tagged addressed in the same step. That closure is deliberate, not a failure: the job exits 0.
 set -euo pipefail
@@ -12,6 +16,7 @@ set -euo pipefail
 : "${REPO:?}" "${ISSUE_NUMBER:?}"
 FIELD="${FIELD:-Affected Minecraft versions}"
 VERSION_RE='^[0-9]+(\.[0-9]+){1,2}$'
+NO_TEST_VERSIONS="${NO_TEST_VERSIONS-docs,metadata}"
 MARKER="${MARKER:-<!-- minecheck-version-check -->}"
 LABEL_ON_OPEN="${LABEL_ON_OPEN-unaddressed}"
 
@@ -82,9 +87,6 @@ else
   known=$(gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name' \
     | sed -n 's#^\(.\+\)/development$#\1#p' | grep -E "$VERSION_RE" | sort -u || true)
 fi
-[[ -n "$known" ]] ||
-  fail "$REPO has no <version>/development branch and no versions input was given"
-
 valid_list=$(tr '\n' ',' <<<"$known" | sed 's/,$//; s/,/, /g')
 
 reject() {
@@ -112,25 +114,40 @@ fi
 
 mapfile -t requested < <(printf '%s\n' "${requested[@]}" | awk '!seen[$0]++')
 
+no_test=$(tr ',' '\n' <<<"$NO_TEST_VERSIONS" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | awk 'NF')
+no_test_example=$(head -1 <<<"$no_test")
+
 bad=()
 for token in "${requested[@]}"; do
-  [[ "$token" =~ $VERSION_RE ]] || bad+=("$token")
+  [[ "$token" =~ $VERSION_RE ]] && continue
+  grep -qxF -- "$token" <<<"$no_test" || bad+=("$token")
 done
 if (( ${#bad[@]} > 0 )); then
   quoted=$(printf '`%s`, ' "${bad[@]}")
-  reject "Not a valid Minecraft version list: ${quoted%, }. Use comma-separated versions like \`1.19.2, 1.20.1\`."
+  reject "Not a valid Minecraft version list: ${quoted%, }. Use comma-separated versions like \`1.19.2, 1.20.1\`, or \`${no_test_example}\` for a change that touches no Minecraft version."
 fi
 
-unknown=()
+# Only a real version has to have a branch. A field naming nothing but no-test values is complete on
+# its own, which is the whole point of them: the change has no version to port.
+real=()
 for version in "${requested[@]}"; do
-  grep -qxF -- "$version" <<<"$known" || unknown+=("$version")
+  grep -qxF -- "$version" <<<"$no_test" || real+=("$version")
 done
-if (( ${#unknown[@]} > 0 )); then
-  quoted=$(printf '`%s`, ' "${unknown[@]}")
-  reject "No \`<version>/development\` branch exists for: ${quoted%, }. Port the version first, or list only supported versions."
+if (( ${#real[@]} > 0 )); then
+  [[ -n "$known" ]] ||
+    fail "$REPO has no <version>/development branch and no versions input was given"
+
+  unknown=()
+  for version in "${real[@]}"; do
+    grep -qxF -- "$version" <<<"$known" || unknown+=("$version")
+  done
+  if (( ${#unknown[@]} > 0 )); then
+    quoted=$(printf '`%s`, ' "${unknown[@]}")
+    reject "No \`<version>/development\` branch exists for: ${quoted%, }. Port the version first, or list only supported versions."
+  fi
 fi
 
-for version in "${requested[@]}"; do
+for version in "${real[@]}"; do
   gh label create "versions/$version" --repo "$REPO" --color 1D76DB \
     --description "Affects Minecraft $version" --force > /dev/null
   gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label "versions/$version" > /dev/null

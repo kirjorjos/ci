@@ -322,7 +322,8 @@ pass the whole-tree suite before the release job merges it.
 Two things keep that from being the only picture. A pull request's matrix runs the nodes of the
 Minecraft versions its issue names - the issue form's *Affected Minecraft versions* field, or `all`
 for a change that really does touch everything - so a fix to 1.19.2 does not queue the other 36
-versions. And a `*/main` promotion runs every node: it has no rules verdict to wait for (the
+versions. A change that touches no version at all names `docs` there instead: the matrix then runs no
+test leg, and the formatting/plugin job is the whole gate (`skip_versions`, default `docs,metadata`). And a `*/main` promotion runs every node: it has no rules verdict to wait for (the
 dispatcher resolves no type for a promotion), so `Merge gate` there is the suite alone, and the
 release job waits for that context on the promotion PR before it merges, tags and publishes.
 

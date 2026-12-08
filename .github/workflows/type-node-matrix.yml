@@ -29,6 +29,14 @@ on:
         required: false
         type: string
         default: ''
+      skip_versions:
+        description: >-
+          Comma-separated values a scope may name that are not Minecraft versions, e.g. `docs`. Naming
+          only those asks for no test leg - the formatting/plugin job still runs - which is the scope
+          for a change that touches no node. Naming one beside a real version just leaves it out.
+        required: false
+        type: string
+        default: 'docs,metadata'
 
 permissions:
   contents: read
@@ -39,6 +47,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       nodes: ${{ steps.read.outputs.nodes }}
+      skip: ${{ steps.read.outputs.skip }}
       jdk: ${{ steps.read.outputs.jdk }}
       checktask: ${{ steps.read.outputs.checktask }}
     steps:
@@ -50,6 +59,11 @@ jobs:
 
       - name: Read the node list
         id: read
+        # Both values reach a shell, and one of them is an issue body: the environment is how they get
+        # there, so a quote in the field cannot end the line it is in.
+        env:
+          SELECTED: ${{ inputs.minecraft_versions }}
+          SKIP_VERSIONS: ${{ inputs.skip_versions }}
         run: |
           set -euo pipefail
           # The tree is the node list: `versions.json` carries one `node:minecraft:script` entry per
@@ -65,7 +79,23 @@ jobs:
           # those versions' nodes only: one tree holds every version at once, so running all of them
           # for a change to one is slow and no better at catching a regression in that one. A
           # promotion names nothing and gets the whole tree.
-          nodes=$(SELECTED="${{ inputs.minecraft_versions }}" python3 - <<'PY'
+          #
+          # A scope may also name a value that is not a Minecraft version at all (`skip_versions`:
+          # `docs`, `metadata`). Naming only those is a scope, not a version typo: it asks for no test
+          # leg. The formatting/plugin job below still runs, so a documentation change is still
+          # formatted and the tree is still checked.
+          skip_list=",$(tr -d ' \t' <<<",$SKIP_VERSIONS"),"
+          skip=false
+          if [[ -n "${SELECTED//,/}" ]]; then
+            skip=true
+            for token in ${SELECTED//,/ }; do
+              case "$skip_list" in
+                *",$token,"*) ;;
+                *) skip=false ;;
+              esac
+            done
+          fi
+          nodes=$(python3 - <<'PY'
           import json
           import os
           import sys
@@ -77,17 +107,31 @@ jobs:
               entries = json.load(handle)["versions"]
           nodes = [entry.split(":")[0] for entry in entries if entry.count(":") == 2]
 
-          wanted = [v.strip() for v in os.environ.get("SELECTED", "").split(",") if v.strip()]
+          # A value in `skip_versions` names no node: it is the scope's way of saying there is nothing
+          # for this matrix to test, so it is dropped before the versions are matched.
+          skip = {v.strip() for v in os.environ.get("SKIP_VERSIONS", "").split(",") if v.strip()}
+          wanted = [
+              v.strip()
+              for v in os.environ.get("SELECTED", "").split(",")
+              if v.strip() and v.strip() not in skip
+          ]
           if wanted:
               unknown = [v for v in wanted if v not in {mc_of(n) for n in nodes}]
               if unknown:
                   sys.exit(f"::error::no node in versions.json for: {', '.join(unknown)}")
               nodes = [n for n in nodes if mc_of(n) in wanted]
+          elif os.environ.get("SELECTED", "").strip():
+              # Only a `skip_versions` value was named: an empty node list is the answer.
+              nodes = []
           print(" ".join(nodes))
           PY
           )
-          if [[ -z "${nodes// /}" ]]; then
+          if [[ -z "${nodes// /}" ]] && [[ "$skip" != true ]]; then
             echo "::error::$file lists no nodes"
+            exit 1
+          fi
+          if [[ "$skip" == true ]] && [[ -n "${nodes// /}" ]]; then
+            echo "::error::$SELECTED names no Minecraft version but $file matched nodes for it"
             exit 1
           fi
           # The file comes from the PR's head, so a fork controls it: keep every node to a name that
@@ -99,6 +143,10 @@ jobs:
             fi
           done
           echo "nodes=$(printf '%s\n' $nodes | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          if [[ "$skip" == true ]]; then
+            echo "::notice::$SELECTED names no Minecraft version: no test leg runs for it"
+          fi
           echo "Nodes: $nodes"
 
           # The two knobs a product needs: the JDK it builds with, and the task that covers
@@ -168,6 +216,9 @@ jobs:
   test:
     name: test (${{ matrix.node }})
     needs: plan
+    # A scope that names only `docs`/`metadata` has no leg to run, and an empty matrix is an error in
+    # GitHub's eyes rather than a skip - so the plan answers, and the job stays out of the way.
+    if: needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     strategy:
@@ -462,8 +513,17 @@ jobs:
       - name: Require every node and the module job
         run: |
           set -euo pipefail
-          echo "plan=${{ needs.plan.result }} module=${{ needs.module.result }} test=${{ needs.test.result }}"
+          echo "plan=${{ needs.plan.result }} module=${{ needs.module.result }} test=${{ needs.test.result }} skip=${{ needs.plan.outputs.skip }}"
           [[ "${{ needs.plan.result }}" == "success" ]] || { echo "::error::the node plan failed"; exit 1; }
           [[ "${{ needs.module.result }}" == "success" ]] || { echo "::error::formatting or the plugin tests failed"; exit 1; }
-          [[ "${{ needs.test.result }}" == "success" ]] || { echo "::error::a node failed"; exit 1; }
-          echo "Every node passed."
+          # A scope that names no Minecraft version has no leg to run, so a skipped matrix is that
+          # scope's pass - and only that scope's: a leg that failed is a failure, and a skip the plan
+          # did not ask for is still a matrix that tested nothing.
+          if [[ "${{ needs.test.result }}" == "success" ]]; then
+            echo "Every node passed."
+          elif [[ "${{ needs.test.result }}" == "skipped" && "${{ needs.plan.outputs.skip }}" == "true" ]]; then
+            echo "No Minecraft version is in scope: the formatting/plugin job is this run's gate."
+          else
+            echo "::error::a node failed (${{ needs.test.result }})"
+            exit 1
+          fi
