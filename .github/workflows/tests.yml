@@ -57,6 +57,15 @@ jobs:
           bash mc-mods-stonecutter/tests/pr-scope.sh
           bash mc-mods-stonecutter/tests/matrix-scope.sh
 
+      # The field a pull request's scope is read from: a real version needs its branch, and a no-test
+      # value (`docs`) is a scope that needs none at all.
+      - name: Validate an issue's affected versions
+        run: |
+          set -euo pipefail
+          for product in mc-mods-version-branches mc-mods-stonecutter; do
+            bash "$product/tests/issue-versions.sh"
+          done
+
       # The suite sweep decides its own nodes and tasks from what is in the tree, and both probes
       # read the shared scripts tree plus a version's overlay.
       - name: Decide a suite sweep's nodes and tasks

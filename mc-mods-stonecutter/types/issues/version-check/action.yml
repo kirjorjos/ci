@@ -20,6 +20,13 @@ inputs:
       default because a branch cannot claim a line the repository does not carry.
     required: false
     default: ""
+  no-test-versions:
+    description: >-
+      Comma-separated values the field may name that are not Minecraft versions, e.g. `docs`: the scope
+      for a change that touches no version at all. They need no branch and get no `versions/<mc>`
+      label. Empty means only real versions are accepted.
+    required: false
+    default: "docs,metadata"
   event-action:
     description: >-
       The event action (opened, reopened, edited). Only `opened` applies the unaddressed tag; pass
@@ -48,6 +55,7 @@ runs:
         ISSUE_NUMBER: ${{ inputs.issue-number }}
         FIELD: ${{ inputs.field }}
         VERSIONS: ${{ inputs.versions }}
+        NO_TEST_VERSIONS: ${{ inputs.no-test-versions }}
         EVENT_ACTION: ${{ inputs.event-action }}
         LABEL_ON_OPEN: ${{ inputs.label-on-open }}
       run: bash "${{ github.action_path }}/version-check.sh"
