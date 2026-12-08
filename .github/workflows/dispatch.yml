@@ -96,7 +96,10 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: kirjorjos/ci/.github/workflows/type-issues.yml@mc-mods-version-branches/v4
+    # The stonecutter track's own issue check: it validates against the tree's `versions.json` node
+    # list, where the version-branches copy validates against `<version>/development` branches a
+    # single tree does not have.
+    uses: kirjorjos/ci/.github/workflows/type-issues.yml@mc-mods-stonecutter/v1
 
   # The one type that runs on `pull_request_target` rather than `pull_request`: it comments on and
   # closes pull requests, which a fork's read-only token cannot do. It never checks the PR out.
