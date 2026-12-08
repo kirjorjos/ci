@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Validates the issue form's affected-version field and applies the versions/<mc> labels.
 #
-# The supported set is read from the repository itself - every branch named <version>/development -
-# so a shared action can never drift from the lines a consumer actually carries. `versions` overrides
-# that when a caller wants the list pinned in a workflow instead.
+# The supported set is read from the repository's own `versions.json` - every node's Minecraft version
+# in the single tree - so a shared action can never drift from the versions a consumer actually
+# carries. `versions` overrides that when a caller wants the list pinned in a workflow instead.
 #
 # A value in `NO_TEST_VERSIONS` (`docs`, `metadata`) is not a Minecraft version but a scope: it is the
 # answer for a change that touches no version at all, so it needs no branch, gets no `versions/<mc>`
@@ -84,14 +84,17 @@ if [[ -n "${VERSIONS-}" ]]; then
   known=$(tr ',' '\n' <<<"$VERSIONS" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
     | awk 'NF && !seen[$0]++' | sort)
 else
-  known=$(gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name' \
-    | sed -n 's#^\(.\+\)/development$#\1#p' | grep -E "$VERSION_RE" | sort -u || true)
+  # A single-tree consumer lists its nodes in `versions.json` as `name:minecraft:build script`; the
+  # Minecraft version is the middle field, and it is the only set the tree can claim to carry.
+  known=$(gh api "repos/$REPO/contents/versions.json" -H "Accept: application/vnd.github.raw" \
+    | jq -r '.versions[]?' | awk -F: 'NF >= 2 { print $2 }' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort -u || true)
 fi
 valid_list=$(tr '\n' ',' <<<"$known" | sed 's/,$//; s/,/, /g')
 
 reject() {
   local problem="$1"
-  post_comment "$(printf '**This issue was closed by the version check.**\n\n**Reason:** %s\n\nSupported versions: %s\n\nEdit the **%s** field to only list versions that have a `<version>/development` branch, then reopen the issue.' \
+  post_comment "$(printf '**This issue was closed by the version check.**\n\n**Reason:** %s\n\nSupported versions: %s\n\nEdit the **%s** field to only list versions the tree has a node for, then reopen the issue.' \
     "$problem" "$valid_list" "$FIELD")"
   if [[ -n "$LABEL_ON_OPEN" ]]; then
     gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --remove-label "$LABEL_ON_OPEN" > /dev/null 2>&1 || true
@@ -135,7 +138,7 @@ for version in "${requested[@]}"; do
 done
 if (( ${#real[@]} > 0 )); then
   [[ -n "$known" ]] ||
-    fail "$REPO has no <version>/development branch and no versions input was given"
+    fail "$REPO has no versions.json node list and no versions input was given"
 
   unknown=()
   for version in "${real[@]}"; do
@@ -143,7 +146,7 @@ if (( ${#real[@]} > 0 )); then
   done
   if (( ${#unknown[@]} > 0 )); then
     quoted=$(printf '`%s`, ' "${unknown[@]}")
-    reject "No \`<version>/development\` branch exists for: ${quoted%, }. Port the version first, or list only supported versions."
+    reject "No node in \`versions.json\` exists for: ${quoted%, }. Add the version to the tree first, or list only supported versions."
   fi
 fi
 

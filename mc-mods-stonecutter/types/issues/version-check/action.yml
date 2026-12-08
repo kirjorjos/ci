@@ -1,7 +1,8 @@
 name: Issue version check
 description: >-
-  Validates the issue form's affected-version field against the repository's `<version>/development`
-  branches, applies the `versions/<mc>` labels, and closes an issue whose versions cannot be worked.
+  Validates the issue form's affected-version field against the versions the repository's
+  `versions.json` lists a node for, applies the `versions/<mc>` labels, and closes an issue whose
+  versions cannot be worked.
   Applies the `unaddressed` tag on open, so the tag means "CI has not said anything yet".
 inputs:
   repo:
@@ -16,8 +17,8 @@ inputs:
     default: Affected Minecraft versions
   versions:
     description: >-
-      Comma-separated supported versions. Empty means "read them from the branch list", which is the
-      default because a branch cannot claim a line the repository does not carry.
+      Comma-separated supported versions. Empty means "read them from the tree's versions.json", which
+      is the default because the node list cannot claim a version the repository does not build.
     required: false
     default: ""
   no-test-versions:
