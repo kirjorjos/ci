@@ -27,7 +27,7 @@ inputs:
     default: "Confirmed in "
   versions:
     description: >-
-      Comma-separated supported versions. Empty reads them from the `<version>/development` branches,
+      Comma-separated supported versions. Empty reads them from the tree's `versions.json`,
       so a comment can never label an issue with a line that does not exist.
     required: false
     default: ""

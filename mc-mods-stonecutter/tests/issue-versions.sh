@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pins what the issue form's affected-version field may say: a real version has to have a
-# `<version>/development` branch, and a no-test value (`docs`, `metadata`) is a scope that needs none -
+# Pins what the issue form's affected-version field may say: a real version has to have a node in the
+# tree's `versions.json`, and a no-test value (`docs`, `metadata`) is a scope that needs none -
 # which is what lets a documentation change be worked without inventing a Minecraft version for it.
 #
 # The check closes the issues it rejects, so a wrong answer here is an issue someone has to reopen. The
@@ -46,8 +46,8 @@ case "$joined" in
     echo '{}'
     exit 0
     ;;
-  *"/branches"*)
-    printf '%s\n' ${FAKE_BRANCHES-}
+  *"/contents/versions.json"*)
+    printf '%s\n' "${FAKE_VERSIONS-{\"versions\":[]}}"
     exit 0
     ;;
   *"/issues/"*)
@@ -65,9 +65,9 @@ issue_body() {
 }
 
 fail=0
-# run <name> <field> <branches> <no-test values or unset> <want status> <want output line> <want log> <want log absent>
+# run <name> <field> <versions.json body> <no-test values or unset> <want status> <want output line> <want log> <want log absent>
 run() {
-  local name=$1 field=$2 branches=$3 no_test=$4 want_status=$5 want_line=$6 want_log=$7
+  local name=$1 field=$2 versions=$3 no_test=$4 want_status=$5 want_line=$6 want_log=$7
   local want_absent=${8-}
   local out=$work/out-$name logfile=$work/log-$name status
   : > "$out"
@@ -76,7 +76,7 @@ run() {
 
   local envs=(
     PATH="$work/bin:$PATH" REPO=acme/widget ISSUE_NUMBER=7
-    FAKE_LOG="$logfile" FAKE_ISSUE="$work/issue.json" FAKE_BRANCHES="$branches"
+    FAKE_LOG="$logfile" FAKE_ISSUE="$work/issue.json" FAKE_VERSIONS="$versions"
     GITHUB_OUTPUT="$out"
   )
   # An empty argument means "unset", so the action's own default applies; `__empty__` is the explicit
@@ -116,19 +116,22 @@ run() {
   echo "ok $name"
 }
 
-# A tree has no `<version>/development` branch at all, which is the case that made this necessary: a
-# `docs` issue is complete on its own, and must not be closed for naming no version.
-run "docs only, no branches" "docs" "" "" 0 "versions=docs" "" "issue close"
-run "metadata only" "metadata" "" "" 0 "versions=metadata" "" "issue close"
-# Beside a real version it is just another scope value: the version still needs its branch and its
-# label, and the no-test value gets neither.
-run "docs beside a version" "docs, 1.19.2" "1.19.2/development" "" 0 "versions=docs 1.19.2" \
+# The tree's node list is `versions.json`: a version it has no node for is rejected, and one it lists
+# is labelled without asking for a branch that does not exist.
+TREE='{"versions":["1.19.2-forge:1.19.2:versions/1.19.2-forge/build.gradle.kts","1.19.2-fabric:1.19.2:versions/1.19.2-fabric/build.gradle.kts"]}'
+NO_NODES='{"versions":[]}'
+# A `docs` issue is complete on its own, and must not be closed for naming no version.
+run "docs only, no nodes" "docs" "$NO_NODES" "" 0 "versions=docs" "" "issue close"
+run "metadata only" "metadata" "$NO_NODES" "" 0 "versions=metadata" "" "issue close"
+# Beside a real version it is just another scope value: the version still needs its node and its label,
+# and the no-test value gets neither.
+run "docs beside a version" "docs, 1.19.2" "$TREE" "" 0 "versions=docs 1.19.2" \
   "versions/1.19.2" "versions/docs"
-# The existing verdicts stay: an unknown version and a value that is not a version are rejected.
-run "unknown version" "1.99" "1.19.2/development" "" 0 "closed=true" "issue close" ""
-run "not a version" "foo" "1.19.2/development" "" 0 "closed=true" "issue close" ""
+# The existing verdicts stay: a version with no node and a value that is not a version are rejected.
+run "unknown version" "1.99" "$TREE" "" 0 "closed=true" "issue close" ""
+run "not a version" "foo" "$TREE" "" 0 "closed=true" "issue close" ""
 # Opting out restores the strict answer, which is what a product with no no-test scope wants.
-run "opted out" "docs" "" __empty__ 0 "closed=true" "issue close" ""
+run "opted out" "docs" "$NO_NODES" __empty__ 0 "closed=true" "issue close"
 
 if (( fail )); then
   exit 1

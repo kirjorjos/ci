@@ -4,7 +4,7 @@
 # Collaborators only: the association comes from the event payload, so a stranger's comment costs no
 # API call and produces nothing at all - no reply, no label, no failure.
 #
-# A version with no <version>/development branch is skipped rather than labelled: the label names a
+# A version with no node in `versions.json` is skipped rather than labelled: the label names a
 # version line, and a line that does not exist has nothing to be fixed on. The skip is recorded in
 # the step summary (CI said something actionable, so no comment is added to the issue).
 set -euo pipefail
@@ -72,11 +72,12 @@ if [[ -n "${VERSIONS-}" ]]; then
   known=$(tr ',' '\n' <<<"$VERSIONS" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
     | awk 'NF && !seen[$0]++' | sort)
 else
-  known=$(gh api "repos/$REPO/branches?per_page=100" --paginate --jq '.[].name' \
-    | sed -n 's#^\(.\+\)/development$#\1#p' | grep -E "$VERSION_RE" | sort -u || true)
+  known=$(gh api "repos/$REPO/contents/versions.json" -H "Accept: application/vnd.github.raw" \
+    | jq -r '.versions[]?' | awk -F: 'NF >= 2 { print $2 }' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | sort -u || true)
 fi
 if [[ -z "$known" ]]; then
-  echo "::error::$REPO has no <version>/development branch and no versions input was given"
+  echo "::error::$REPO has no versions.json node list and no versions input was given"
   exit 1
 fi
 
@@ -113,7 +114,7 @@ echo "#$ISSUE_NUMBER confirmed on ${applied:-nothing}${skipped:+ (skipped: $skip
   fi
   if [[ -n "$skipped" ]]; then
     echo
-    echo "Skipped (no \`<version>/development\` branch): ${skipped}"
+    echo "Skipped (no node in \`versions.json\`): ${skipped}"
   fi
 } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 emit
