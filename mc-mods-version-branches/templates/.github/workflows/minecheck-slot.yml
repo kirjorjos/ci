@@ -26,6 +26,10 @@ permissions:
   contents: write
   checks: write
   pull-requests: write
+  # The scheduler cancels a superseded run: a queued one holds the concurrency group its
+  # replacement needs, and recovering it is the difference between a line that heals itself and one
+  # that waits out the holder's 90-minute lease.
+  actions: write
 
 concurrency:
   group: test-slot-scheduler
@@ -39,6 +43,7 @@ jobs:
       contents: write
       checks: write
       pull-requests: write
+      actions: write
     secrets: inherit
     with:
       force: ${{ inputs.force || 'false' }}

@@ -301,6 +301,59 @@ def put_check(sha: str, status: str, conclusion: str | None, title: str, summary
         warn(f"could not report the Test queue check on {sha[:7]}: {error}")
 
 
+def holder_moved(holder: dict) -> bool:
+    """Whether a granted pull request has moved on since it took the slot.
+
+    A failed lookup is not a move: clearing a grant on an API hiccup would run two matrices at
+    once. A closed pull request is one, and so is a head commit that is no longer the one the pull
+    request shows. The second is the common one: a push supersedes the run that holds the slot,
+    concurrency cancels it, and a cancelled run never reaches its `release` job - so nothing hands
+    the slot back and the line waits out the whole lease with work queued behind it.
+    """
+    if holder.get("kind") != "pr" or not holder.get("pr"):
+        return False
+    info = pr_info(holder["pr"])
+    return bool(info) and (info.get("state") != "open" or info.get("sha") != holder.get("sha"))
+
+
+def cancel_stale(sha: str, why: str) -> None:
+    """Cancel the pull request runs of a commit the queue has dropped.
+
+    A superseded run cannot be counted on to end: concurrency requests the cancel, but a run that
+    never reached a runner sits in `queued` and GitHub keeps it there - which is also why the run
+    that replaced it never starts, because both are in the same concurrency group. A queued run is
+    force-cancelled, which is the API's way of dropping it without a runner; a running one gets the
+    ordinary cancel.
+
+    Best effort by design: the app token may not carry Actions: write, and a refusal is a warning,
+    not a reason to keep a grant that nothing will release.
+    """
+    if not sha:
+        return
+    try:
+        runs = api(f"repos/{repo()}/actions/runs?head_sha={sha}&per_page=50").get("workflow_runs") or []
+    except (SlotError, json.JSONDecodeError) as error:
+        warn(f"could not list the runs of {sha[:7]}: {error}")
+        return
+    for run in runs:
+        # Only pull request runs. The same commit also carries the post-merge chore
+        # (`workflow_run`) on a development push, and that is not superseded work.
+        if run.get("event") not in {"pull_request", "pull_request_target"}:
+            continue
+        status = run.get("status")
+        if status in {"queued", "waiting", "pending", "requested"}:
+            verb = "force-cancel"
+        elif status == "in_progress":
+            verb = "cancel"
+        else:
+            continue
+        proc = gh(["api", "-X", "POST", f"repos/{repo()}/actions/runs/{run['id']}/{verb}"], check=False)
+        if proc.returncode == 0:
+            log(f"cancelled run {run['id']} ({run.get('name')}) of {sha[:7]}: {why}")
+        else:
+            warn(f"could not cancel run {run['id']} of {sha[:7]}: {proc.stderr.strip() or proc.stdout.strip()}")
+
+
 # --------------------------------------------------------------------------------------------------
 # State transitions
 
@@ -329,6 +382,16 @@ def prune(state: dict, force: bool) -> bool:
         elif lease_until <= now():
             log(f"the holder's lease expired at {holder['lease_until']}")
             changed = True
+        elif holder_moved(holder):
+            # Before `abandoned`: a superseded run can still be listed as queued, which is exactly
+            # the state `run_alive` reads as "coming back" and the reason the lease was the only
+            # thing that ever freed the line.
+            log(
+                f"the {holder.get('kind')} grant of {holder['sha'][:7]} is superseded: PR "
+                f"#{holder['pr']} moved on, so nothing will release it"
+            )
+            cancel_stale(holder["sha"], f"PR #{holder['pr']} moved on")
+            changed = True
         elif abandoned:
             log(
                 f"the {holder.get('kind')} grant of {holder['sha'][:7]} is orphaned: no run of that "
@@ -346,6 +409,8 @@ def prune(state: dict, force: bool) -> bool:
             info = pr_info(entry["pr"])
             if not info or info.get("state") != "open" or info.get("sha") != entry["sha"]:
                 log(f"dropping PR #{entry['pr']}: closed, merged, or its head moved")
+                if info:
+                    cancel_stale(entry["sha"], f"PR #{entry['pr']} moved on")
                 changed = True
                 continue
         elif entry["kind"] == "chore":
