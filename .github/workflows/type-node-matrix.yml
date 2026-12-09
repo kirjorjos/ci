@@ -208,8 +208,29 @@ jobs:
 
       - name: Formatting and the plugin's own tests
         run: |
+          # A Gradle run that cannot fetch a plugin or a module failed on the network, not on the
+          # code, so it is retried until the job's own timeout is what stops it: an outage on the
+          # plugin portal or a Maven mirror must never be what turns this suite red. Anything else
+          # fails on the first attempt, because that is the suite's own verdict.
+          gradle_with_retries() {
+            # pipefail so the function reads Gradle's status and not `tee`'s.
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
           set -euo pipefail
-          ./gradlew ${{ needs.plan.outputs.checktask }} --no-daemon --console=plain \
+          gradle_with_retries ${{ needs.plan.outputs.checktask }} --no-daemon --console=plain \
             -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
@@ -336,6 +357,27 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
+          # A Gradle run that cannot fetch a plugin or a module failed on the network, not on the
+          # code, so it is retried until the job's own timeout is what stops it: an outage on the
+          # plugin portal or a Maven mirror must never be what turns this suite red. Anything else
+          # fails on the first attempt, because that is the suite's own verdict.
+          gradle_with_retries() {
+            # pipefail so the function reads Gradle's status and not `tee`'s.
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
           set -euo pipefail
           # Step 1 of the screenshot flow: a picture that differs or is missing here is a *finding*
           # for the PR comment and the post-merge chore, never a red build; step 2 owns the verdict.
@@ -345,7 +387,7 @@ jobs:
             REPORT="-Pminecheck.screenshots.report=true"
             MANIFEST="-Pminecheck.screenshots.manifest=build/minecheck/shots-report/${{ matrix.node }}.jsonl"
           fi
-          ./gradlew ${{ steps.names.outputs.all }} $REPORT $MANIFEST --continue --no-daemon --console=plain \
+          gradle_with_retries ${{ steps.names.outputs.all }} $REPORT $MANIFEST --continue --no-daemon --console=plain \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
@@ -392,10 +434,31 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
+          # A Gradle run that cannot fetch a plugin or a module failed on the network, not on the
+          # code, so it is retried until the job's own timeout is what stops it: an outage on the
+          # plugin portal or a Maven mirror must never be what turns this suite red. Anything else
+          # fails on the first attempt, because that is the suite's own verdict.
+          gradle_with_retries() {
+            # pipefail so the function reads Gradle's status and not `tee`'s.
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
           set -euo pipefail
           # Step 2, the only screenshot verdict this job owns: identical pixels mean the committed
           # picture is what changed, and the PR is green.
-          ./gradlew ${{ steps.names.outputs.shots }} --continue --no-daemon --console=plain \
+          gradle_with_retries ${{ steps.names.outputs.shots }} --continue --no-daemon --console=plain \
             -Pminecheck.screenshots.compareDir="$RUNNER_TEMP/shots-first" \
             -Pminecheck.screenshots.only="$RUNNER_TEMP/changed-baselines/changed.txt" \
             -Pminecheck.screenshots.manifest="$RUNNER_TEMP/changed-baselines/manifest.jsonl" \
@@ -411,6 +474,27 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
+          # A Gradle run that cannot fetch a plugin or a module failed on the network, not on the
+          # code, so it is retried until the job's own timeout is what stops it: an outage on the
+          # plugin portal or a Maven mirror must never be what turns this suite red. Anything else
+          # fails on the first attempt, because that is the suite's own verdict.
+          gradle_with_retries() {
+            # pipefail so the function reads Gradle's status and not `tee`'s.
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
           set -euo pipefail
           # The check is a Gradle task, so the task's existence is the opt-in.
           if ! ./gradlew -q tasks --all --console=plain 2> /dev/null | grep -qw bootPackagedJars; then
@@ -424,7 +508,7 @@ jobs:
           sed -i "s|^stonecutter active \".*\"|stonecutter active \"${{ matrix.node }}\"|" stonecutter.gradle.kts
           loader='${{ matrix.node }}'
           loader="${loader##*-}"
-          ./gradlew bootPackagedJars -Pboot.only="$loader" --no-daemon --console=plain \
+          gradle_with_retries bootPackagedJars -Pboot.only="$loader" --no-daemon --console=plain \
             -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
