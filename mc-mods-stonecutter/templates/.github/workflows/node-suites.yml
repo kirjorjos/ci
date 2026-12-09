@@ -205,6 +205,27 @@ jobs:
           SUITES: ${{ needs.plan.outputs.suites }}
           NODE: ${{ matrix.node }}
         run: |
+          # A Gradle run that cannot fetch a plugin or a module failed on the network, not on the
+          # code, so it is retried until the job's own timeout is what stops it: an outage on the
+          # plugin portal or a Maven mirror must never be what turns this suite red. Anything else
+          # fails on the first attempt, because that is the suite's own verdict.
+          gradle_with_retries() {
+            # pipefail so the function reads Gradle's status and not `tee`'s.
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
           set -euo pipefail
           mc="${NODE%-*}"
           # The same two trees the plan probes, so a leg cannot run a suite the plan counted it in
@@ -230,7 +251,7 @@ jobs:
             exit 1
           fi
           printf 'Running %s\n' "${tasks[*]}"
-          ./gradlew "${tasks[@]}" --continue --no-daemon --console=plain \
+          gradle_with_retries "${tasks[@]}" --continue --no-daemon --console=plain \
             -Pminecheck.baselines=ci \
             -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
