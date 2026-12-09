@@ -77,5 +77,14 @@ jobs:
       - name: Bump from the last tag and start the promotion's suite
         run: bash mc-mods-stonecutter/tests/release-bump.sh
 
+      # A grant whose pull request moved on has to free the line itself - the lease is hours away
+      # and the scheduler only ticks when GitHub feels like it. And a Gradle run that could not
+      # fetch a plugin is retried rather than failing a suite.
+      - name: Free a superseded slot, and retry a Gradle run
+        run: |-
+          set -euo pipefail
+          bash mc-mods-stonecutter/tests/slot-supersede.sh
+          bash mc-mods-stonecutter/tests/gradle-retries.sh
+
       - name: Match every reported check name a ruleset can require
         run: bash .github/tests/ruleset-contexts.sh

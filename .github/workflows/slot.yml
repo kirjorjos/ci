@@ -27,6 +27,10 @@ permissions:
   contents: write
   checks: write
   pull-requests: write
+  # Cancelling a superseded run is a write on Actions. A queued run holds the concurrency group its
+  # replacement needs, and nothing else ever drops it; the app token is capped by what is listed
+  # here, so leaving it out makes the cancel a 403 in practice rather than a warning.
+  actions: write
 
 jobs:
   reconcile:
