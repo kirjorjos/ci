@@ -7,8 +7,11 @@ One Stonecutter tree builds every node, so there is no longer a branch per Minec
 `v<version>` tag on it. The version lives in `gradle.properties` (`minecheck.version`), and every jar
 in a release is built from that one commit.
 
-Work happens on `development-issue-<n>`, where `<n>` is the issue the branch addresses. Nothing is
-gated on that name: the suites run, and a branch is never closed for its shape.
+Work happens on `development-issue-<n>`, where `<n>` is the issue the branch addresses. A branch
+that closes several issues names them all, separated by `+`: `development-issue-42+57`. The branch
+name is gated: a pull request into `development` whose source does not name an issue is closed by
+the rules check. The matrix runs the union of every named issue's **Affected Minecraft versions**,
+deduplicated, and the merge records `Fixed in` on each of them.
 
 The `<version>/development` and `<version>/main` lines belong to 3.x, which shipped one Minecraft
 version per branch. They are frozen — a fix goes to `development` and reaches every node at once.

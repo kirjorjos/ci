@@ -144,7 +144,8 @@ jobs:
           echo "number=$(jq -r '.number' <<<"$pr")" >> "$GITHUB_OUTPUT"
           echo "head_sha=$(jq -r '.head.sha' <<<"$pr")" >> "$GITHUB_OUTPUT"
           head_ref="$(jq -r '.head.ref' <<<"$pr")"
-          echo "issue=$(sed -n 's|.*/development-issue-\([0-9]\+\)$|\1|p' <<<"$head_ref")" \
+          # `development-issue-<n>[+<m>...]`: every issue the branch named gets its own comment.
+          echo "issue=$(sed -n 's|^\(.*/\)\{0,1\}development-issue-\([0-9][0-9]*\(+[0-9][0-9]*\)*\)$|\2|p' <<<"$head_ref")" \
             >> "$GITHUB_OUTPUT"
           # <mc>/development -> <mc>
           echo "mc=${BRANCH%%/development}" >> "$GITHUB_OUTPUT"
@@ -312,20 +313,23 @@ jobs:
         run: |
           set -euo pipefail
           body="closed in \`$MC\` by PR #$PR"
-          if gh api "repos/$REPO/issues/$ISSUE/comments" --paginate --jq '.[].body' \
-            | grep -F "$body" >/dev/null; then
-            echo "Issue #$ISSUE already records this merge."
-          else
-            jq -n --arg body "$body" '{body: $body}' \
-              | gh api "repos/$REPO/issues/$ISSUE/comments" --input - >/dev/null
-            echo "Commented #$ISSUE: $body"
-          fi
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            if gh api "repos/$REPO/issues/$issue/comments" --paginate --jq '.[].body' \
+              | grep -F "$body" >/dev/null; then
+              echo "Issue #$issue already records this merge."
+            else
+              jq -n --arg body "$body" '{body: $body}' \
+                | gh api "repos/$REPO/issues/$issue/comments" --input - >/dev/null
+              echo "Commented #$issue: $body"
+            fi
 
-          # `unaddressed` means "CI has not commented on this issue yet", so it comes off in the same
-          # step as the comment - including on a re-run that found the comment already there, since
-          # the tag must not survive a run that had already spoken. Idempotent: an issue carrying no
-          # such label is not an error.
-          gh issue edit "$ISSUE" --repo "$REPO" --remove-label unaddressed >/dev/null 2>&1 || true
+            # `unaddressed` means "CI has not commented on this issue yet", so it comes off in the
+            # same step as the comment - including on a re-run that found the comment already there,
+            # since the tag must not survive a run that had already spoken. Idempotent: an issue
+            # carrying no such label is not an error.
+            gh issue edit "$issue" --repo "$REPO" --remove-label unaddressed >/dev/null 2>&1 || true
+          done < <(tr '+' '\n' <<<"$ISSUE")
 
   # `always()`: a failed sync must still hand the slot on.
   release:

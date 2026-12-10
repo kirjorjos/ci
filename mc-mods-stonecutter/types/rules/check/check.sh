@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Judges a pull request's shape, then acts: close an invalid one, announce a loader removal, note an
-# ungated target, or record `Fixed in <version>` when a development PR merges.
+# ungated target, or record `Fixed in` on every issue a merged development PR names.
 #
 # The rule (`.notes/ci-structure-spec.md`, S5, S11, S14a, S18, S21):
-#   <version>/development  - source must be <version>/development-issue-<n> of the same version
-#   <version>/main         - the release job only (bot-authored, same repository, from development)
+#   development            - source must be `development-issue-<n>[+<n>...]`, each naming a real issue
+#   main                   - the release job only (bot-authored, same repository, from development)
 #   anything else          - a plain contribution: any source, forks included, never closed
 #
 # This runs on `pull_request_target`, which is what lets it comment on and close a fork's pull
@@ -33,30 +33,28 @@ TARGET_VERSION=""
 SOURCE_KIND=""
 SOURCE_VERSION=""
 SOURCE_ISSUE=""
+SOURCE_ISSUES=""
 SOURCE_ISSUE_JSON=""
 SOURCE_ISSUE_STATE=""
 SOURCE_ISSUE_LABELS=""
 
-# Branch grammar. `<version>` admits two-part Minecraft versions (1.8, 1.19, 26.1) and three-part
-# ones (1.19.2); the capture groups are fixed so `BASH_REMATCH[3]` is the issue number below.
-if [[ "$TARGET" =~ ^([0-9]+(\.[0-9]+){1,2})/development-issue-[0-9]+$ ]]; then
+# Branch grammar. One tree carries every Minecraft version, so a work branch names the issues it
+# closes and nothing else: `development-issue-42`, or `development-issue-42+57` for several.
+# `BASH_REMATCH[1]` in the source rule is the whole `+`-separated list and is kept in SOURCE_ISSUES.
+if [[ "$TARGET" =~ ^development-issue-[0-9]+(\+[0-9]+)*$ ]]; then
   TARGET_TYPE=issue
-  TARGET_VERSION="${BASH_REMATCH[1]}"
-elif [[ "$TARGET" =~ ^([0-9]+(\.[0-9]+){1,2})/development$ ]]; then
+elif [[ "$TARGET" == 'development' ]]; then
   TARGET_TYPE=development
-  TARGET_VERSION="${BASH_REMATCH[1]}"
-elif [[ "$TARGET" =~ ^([0-9]+(\.[0-9]+){1,2})/main$ ]]; then
+elif [[ "$TARGET" == 'main' ]]; then
   TARGET_TYPE=main
-  TARGET_VERSION="${BASH_REMATCH[1]}"
 fi
 
-if [[ "$SOURCE" =~ ^([0-9]+(\.[0-9]+){1,2})/development-issue-([0-9]+)$ ]]; then
+if [[ "$SOURCE" =~ ^development-issue-([0-9]+(\+[0-9]+)*)$ ]]; then
   SOURCE_KIND=issue
-  SOURCE_VERSION="${BASH_REMATCH[1]}"
-  SOURCE_ISSUE="${BASH_REMATCH[3]}"
-elif [[ "$SOURCE" =~ ^([0-9]+(\.[0-9]+){1,2})/development$ ]]; then
+  SOURCE_ISSUES="${BASH_REMATCH[1]}"
+  SOURCE_ISSUE="${SOURCE_ISSUES%%+*}"
+elif [[ "$SOURCE" == 'development' ]]; then
   SOURCE_KIND=development
-  SOURCE_VERSION="${BASH_REMATCH[1]}"
 fi
 
 if [[ "$ACTION" != 'closed' ]]; then
@@ -67,41 +65,48 @@ if [[ "$ACTION" != 'closed' ]]; then
     development)
       if [[ "$SOURCE_KIND" != 'issue' ]]; then
         VALID=false
-        REASON="Source branch \`$SOURCE\` is not \`<version>/development-issue-{issue}\`."
-      elif [[ "$SOURCE_VERSION" != "$TARGET_VERSION" ]]; then
-        VALID=false
-        REASON="Source version \`$SOURCE_VERSION\` does not match target version \`$TARGET_VERSION\`."
-      elif [[ "$SOURCE_ISSUE" =~ ^0+$ ]]; then
-        VALID=false
-        REASON="Source branch \`$SOURCE\` names issue #$SOURCE_ISSUE; the issue number must be a positive, non-zero integer."
-      elif ! SOURCE_ISSUE_JSON=$(gh api "repos/$REPO/issues/$SOURCE_ISSUE" 2> /dev/null); then
-        # GitHub answers 404 for a number that never existed and for one that was deleted alike, and
-        # both mean the same thing here: nothing in this repository can be worked under that number.
-        VALID=false
-        REASON="Source branch \`$SOURCE\` names issue #$SOURCE_ISSUE, which does not exist in \`$REPO\`."
-      elif jq -e 'has("pull_request")' <<< "$SOURCE_ISSUE_JSON" > /dev/null; then
-        VALID=false
-        REASON="Source branch \`$SOURCE\` names #$SOURCE_ISSUE, which is a pull request; the source must name an issue."
+        REASON="Source branch \`$SOURCE\` is not \`development-issue-{issue}\`."
       else
-        SOURCE_ISSUE_STATE=$(jq -r '.state // ""' <<< "$SOURCE_ISSUE_JSON")
-        SOURCE_ISSUE_LABELS=$(jq -r '[.labels[]? | if type == "object" then .name else . end] | join(",")' \
-          <<< "$SOURCE_ISSUE_JSON")
+        # Every issue the branch names has to resolve: a merge records `Fixed in` on each of them,
+        # and a wrong number in the first would otherwise cost only its own comment.
+        while IFS= read -r named_issue; do
+          [[ -n "$named_issue" ]] || continue
+          if [[ "$named_issue" =~ ^0+$ ]]; then
+            VALID=false
+            REASON="Source branch \`$SOURCE\` names issue #$named_issue; the issue number must be a positive, non-zero integer."
+            break
+          elif ! named_json=$(gh api "repos/$REPO/issues/$named_issue" 2> /dev/null); then
+            # GitHub answers 404 for a number that never existed and for one that was deleted alike,
+            # and both mean the same thing here: nothing can be worked under that number.
+            VALID=false
+            REASON="Source branch \`$SOURCE\` names issue #$named_issue, which does not exist in \`$REPO\`."
+            break
+          elif jq -e 'has("pull_request")' <<< "$named_json" > /dev/null; then
+            VALID=false
+            REASON="Source branch \`$SOURCE\` names #$named_issue, which is a pull request; the source must name an issue."
+            break
+          fi
+          # The remark is posted once, against the first issue the branch names.
+          if [[ "$named_issue" == "$SOURCE_ISSUE" ]]; then
+            SOURCE_ISSUE_JSON="$named_json"
+            SOURCE_ISSUE_STATE=$(jq -r '.state // ""' <<< "$named_json")
+            SOURCE_ISSUE_LABELS=$(jq -r '[.labels[]? | if type == "object" then .name else . end] | join(",")' \
+              <<< "$named_json")
+          fi
+        done < <(tr '+' '\n' <<< "$SOURCE_ISSUES")
       fi
       ;;
     main)
-      # `main` is release-only: bot-authored, same repository, from that version's development line.
+      # `main` is release-only: bot-authored, from this repository, out of `development`.
       if [[ "$PR_AUTHOR" != 'github-actions[bot]' ]]; then
         VALID=false
-        REASON="\`<version>/main\` only accepts pull requests opened by the release workflow (author \`github-actions[bot]\`), not by \`$PR_AUTHOR\`."
+        REASON="\`main\` only accepts pull requests opened by the release workflow (author \`github-actions[bot]\`), not by \`$PR_AUTHOR\`."
       elif [[ "$HEAD_REPO_NAME" != "$REPO" ]]; then
         VALID=false
-        REASON="\`<version>/main\` only accepts releases from \`$REPO\`; PRs from \`$HEAD_REPO_NAME\` are rejected."
+        REASON="\`main\` only accepts releases from \`$REPO\`; PRs from \`$HEAD_REPO_NAME\` are rejected."
       elif [[ "$SOURCE_KIND" != 'development' ]]; then
         VALID=false
-        REASON="Source branch \`$SOURCE\` is not \`<version>/development\`."
-      elif [[ "$SOURCE_VERSION" != "$TARGET_VERSION" ]]; then
-        VALID=false
-        REASON="Source version \`$SOURCE_VERSION\` does not match target version \`$TARGET_VERSION\`."
+        REASON="Source branch \`$SOURCE\` is not \`development\`."
       fi
       ;;
   esac
@@ -113,21 +118,26 @@ fi
   echo "version=$TARGET_VERSION"
 } >> "${GITHUB_OUTPUT:?}"
 
-# Marks the issue a merged development PR came from, so the release can find and later edit it. The
-# marker is what the release searches for; the prose is what a reader sees.
+# Marks the issues a merged development PR came from, so the release can find and later edit them.
+# The marker is what the release searches for; the prose is what a reader sees. Every issue the
+# branch names gets its own comment.
 record_fixed_in() {
-  local marker="fixed-in:$TARGET_VERSION"
-  local legacy="minecheck-fixed-in:$TARGET_VERSION"
-  # `minecheck-fixed-in:` is what this wrote before the marker was product-neutral. An issue that
-  # already carries it must not collect a second comment for the same line.
-  if gh api "repos/$REPO/issues/$SOURCE_ISSUE/comments" --paginate --jq '.[].body' \
-    | grep -F -e "$marker" -e "$legacy" > /dev/null; then
-    echo "Issue #$SOURCE_ISSUE already records $marker"
-    return
-  fi
-  jq -n --arg body "Fixed in **$TARGET_VERSION** via PR #$PR_NUMBER. <!-- $marker -->" '{body: $body}' \
-    | gh api "repos/$REPO/issues/$SOURCE_ISSUE/comments" --input - > /dev/null
-  echo "Issue #$SOURCE_ISSUE will close when every affected version is released."
+  local marker='fixed-in'
+  local legacy='minecheck-fixed-in'
+  local named_issue
+  while IFS= read -r named_issue; do
+    [[ -n "$named_issue" ]] || continue
+    # `minecheck-fixed-in` is what this wrote before the marker was product-neutral. An issue that
+    # already carries either marker must not collect a second comment for the same pull request.
+    if gh api "repos/$REPO/issues/$named_issue/comments" --paginate --jq '.[].body' \
+      | grep -F -e "<!-- $marker -->" -e "<!-- $legacy -->" > /dev/null; then
+      echo "Issue #$named_issue already records the fixed-in marker"
+      continue
+    fi
+    jq -n --arg body "Fixed via PR #$PR_NUMBER; closes when the next release carries it. <!-- $marker -->" \
+      '{body: $body}' | gh api "repos/$REPO/issues/$named_issue/comments" --input - > /dev/null
+    echo "Issue #$named_issue will close when the next release carries it."
+  done < <(tr '+' '\n' <<< "$SOURCE_ISSUES")
 }
 
 # One comment naming the shape that was violated plus the model, then close. Exiting non-zero is the
@@ -138,9 +148,9 @@ close_invalid() {
     "**This pull request was automatically closed by CI validation.**\n\n" +
     "**Reason:** \($reason)\n\n" +
     "Branch model:\n" +
-    "- `<version>/development-issue-<n>` — work branch; any source\n" +
-    "- `<version>/development` — source: `<version>/development-issue-<n>` of the same version\n" +
-    "- `<version>/main` — release workflow only (bot-authored, same repository, from `<version>/development`)\n" +
+    "- `development-issue-<n>[+<m>...]` — work branch; one branch may close several issues\n" +
+    "- `development` — source: `development-issue-<n>[+<m>...]`\n" +
+    "- `main` — release workflow only (bot-authored, same repository, from `development`)\n" +
     "- any other branch — feature or collation branch; any source, gated by nothing\n\n" +
     "See `.notes/branching-versioning-migration-spec.md` for the full model.\n"
   ')
@@ -192,7 +202,7 @@ Confirm this is intentional before merging."
   echo "Announced the removal of: $(tr '\n' ' ' <<<"$removed")"
 }
 
-# S11's two remarks, neither of which blocks: a pull request into `<version>/development` is valid
+# S11's two remarks, neither of which blocks: a pull request into `development` is valid
 # when its source issue is closed, and when that issue is not labelled `versions/<version>`. Both
 # mean the issue will not be visited at release time (S13b), so the reviewer is told. One comment
 # carries both, and it is removed when neither condition holds - a label added after the fact must
@@ -202,7 +212,7 @@ remark_source_issue() {
   if [[ "$SOURCE_ISSUE_STATE" != 'open' ]]; then
     remarks+=("is **$SOURCE_ISSUE_STATE**. The pull request still merges; the issue simply starts from a closed state.")
   fi
-  if [[ ",$SOURCE_ISSUE_LABELS," != *",versions/$TARGET_VERSION,"* ]]; then
+  if [[ -n "$TARGET_VERSION" && ",$SOURCE_ISSUE_LABELS," != *",versions/$TARGET_VERSION,"* ]]; then
     remarks+=("is not labelled \`versions/$TARGET_VERSION\`, so the release loop will not visit it")
   fi
 
@@ -256,11 +266,11 @@ if [[ "$TARGET_TYPE" == 'other' ]]; then
   {
     echo "### Ungated target"
     echo ""
-    echo "\`$TARGET\` is neither \`<version>/development\` nor \`<version>/main\`. This PR runs the"
+    echo "\`$TARGET\` is neither \`development\` nor \`main\`. This PR runs the"
     echo "full loader matrix, no required check gates it, and it is never closed for its shape."
     echo ""
-    echo "Recognized gated shapes: \`<version>/development\` (from \`<version>/development-issue-<n>\`)"
-    echo "and \`<version>/main\` (release workflow only)."
+    echo "Recognized gated shapes: \`development\` (from \`development-issue-<n>\`)"
+    echo "and \`main\` (release workflow only)."
   } >> "${GITHUB_STEP_SUMMARY:?}"
 fi
 

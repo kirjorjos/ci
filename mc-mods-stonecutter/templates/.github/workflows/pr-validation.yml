@@ -122,39 +122,52 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          # The branch name carries the issue (`<mc>/development-issue-<n>`); a body reference is
-          # the fallback for a target whose naming rule does not include one.
-          issue="$(sed -n 's/.*-issue-\([0-9][0-9]*\)$/\1/p' <<<"$HEAD_REF" | head -1)"
-          if [[ -z "$issue" ]]; then
-            issue="$(grep -oE '#[0-9]+' <<<"${BODY:-}" | head -1 | tr -d '#')" || true
+          # The branch names the issues it closes (`development-issue-<n>[+<m>...]`); a body
+          # reference is the fallback for a target whose naming rule does not include one.
+          issues="$(sed -n 's|^\(.*/\)\{0,1\}development-issue-\([0-9][0-9]*\(+[0-9][0-9]*\)*\)$|\2|p' <<<"$HEAD_REF" | head -1)"
+          if [[ -z "$issues" ]]; then
+            issues="$(grep -oE '#[0-9]+' <<<"${BODY:-}" | head -1 | tr -d '#' || true)"
           fi
-          if [[ -z "${issue:-}" ]]; then
+          if [[ -z "${issues:-}" ]]; then
             echo "::error::pull request #$NUMBER names no issue, so its matrix would have no version scope"
             exit 1
           fi
-          body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
-          if [[ -z "$body" ]]; then
-            echo "::error::issue #$issue could not be read; cannot work out which versions this pull request affects"
-            exit 1
-          fi
-          # An issue form renders one `### <field>` section per question, so the answer is everything
-          # between this heading and the next - and the value may be a comma list or one per line.
-          field="$(awk '
-            /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
-            grab && /^### / { exit }
-            grab { print }
-          ' <<<"$body")"
-          # Spaces and tabs only: `[:space:]` includes the newlines the first `tr` just made.
-          versions="$(tr ',' '\n' <<<"$field" | tr -d ' \t' | sed '/^$/d' | paste -sd, -)"
-          if [[ -z "$versions" ]]; then
-            echo "::error::issue #$issue has no 'Affected Minecraft versions' field; a pull request's matrix needs the versions it touches"
-            exit 1
-          fi
-          if [[ "$versions" == "all" ]]; then
-            echo "Issue #$issue asks for every version: the matrix runs the whole tree."
+          # Every named issue contributes its versions; the matrix runs the deduplicated union, so a
+          # branch that closes issues from two Minecraft lines is tested on both.
+          union=""
+          wants_all=false
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
+            if [[ -z "$body" ]]; then
+              echo "::error::issue #$issue could not be read; cannot work out which versions this pull request affects"
+              exit 1
+            fi
+            # An issue form renders one `### <field>` section per question, so the answer is everything
+            # between this heading and the next - and the value may be a comma list or one per line.
+            field="$(awk '
+              /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+              grab && /^### / { exit }
+              grab { print }
+            ' <<<"$body")"
+            # Spaces and tabs only: `[:space:]` includes the newlines the first `tr` just made.
+            found="$(tr ',' '\n' <<<"$field" | tr -d ' \t' | sed '/^$/d' | paste -sd, -)"
+            if [[ -z "$found" ]]; then
+              echo "::error::issue #$issue has no 'Affected Minecraft versions' field; a pull request's matrix needs the versions it touches"
+              exit 1
+            fi
+            if [[ "$found" == 'all' ]]; then
+              wants_all=true
+            else
+              union="${union:+$union,}$found"
+            fi
+          done < <(tr '+' '\n' <<<"$issues")
+          if [[ "$wants_all" == 'true' ]]; then
+            echo "Issue(s) $issues ask for every version: the matrix runs the whole tree."
             versions=""
           else
-            echo "Issue #$issue affects: $versions"
+            versions="$(tr ',' '\n' <<<"$union" | sed '/^$/d' | awk '!seen[$0]++' | paste -sd, -)"
+            echo "Issues $issues affect: $versions"
           fi
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
 
