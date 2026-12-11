@@ -154,6 +154,8 @@ while IFS=$'\t' read -r number state reason; do
     echo "#$number ($state): shipped in $tag by ${sha:0:7}"
     edit "$number" --add-label resolved || exit 1
     drop_label "$number" fixed-in-dev
+    # A closed issue has had something happen to it, whatever its history says.
+    drop_label "$number" unaddressed
     if [[ "$state" == 'open' ]]; then
       if (( dry_run )); then
         echo "  would: gh issue close $number --reason completed"
@@ -180,9 +182,10 @@ while IFS=$'\t' read -r number state reason; do
     continue
   fi
 
-  if [[ "$state" == 'closed' && "$reason" == 'COMPLETED' ]]; then
+      if [[ "$state" == 'closed' && "$reason" == 'COMPLETED' ]]; then
     echo "#$number (closed): no closing commit, the oldest shape there is"
     edit "$number" --add-label resolved || exit 1
+    drop_label "$number" unaddressed
     required=$(( required + 1 ))
     continue
   fi
