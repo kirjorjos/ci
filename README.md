@@ -278,6 +278,11 @@ issue is major, **minor** if any is `Enhancement/minor`, **patch** when every on
 There is no patch/minor/major choice at dispatch any more, and a dispatch refuses - naming every
 offending issue - while one carries none of the four, or while nothing is `fixed-in-dev` to release.
 
+An issue whose affected versions are `docs` is exempt on both sides: it changes no Minecraft version,
+so nothing a script can call changes, and it rides the release it is in without being labelled and
+without deciding its number. A release whose only `fixed-in-dev` issues are docs ones has nothing to
+ship and refuses as such.
+
 `scripts/backfill-issue-labels.sh` applies the same decision to the issues that existed before the
 type did, from the repository itself: a commit on `development` saying `Fixes #<n>` makes an issue
 `fixed-in-dev`, the same commit inside the release tag makes it `resolved`, and an issue with

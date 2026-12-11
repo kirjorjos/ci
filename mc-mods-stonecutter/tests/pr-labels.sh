@@ -44,11 +44,20 @@ fi
 
 cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
-# Only the call the step makes: `gh api repos/<owner>/<name>/issues/<n> --jq '...join(",")'`. The
-# stub answers with `$STUB_DIR/<n>.labels`, which holds the comma-separated label names already -
-# the real `jq` expression's own output - and an empty string for an issue with none.
+# Only the calls the step makes, both `gh api repos/<owner>/<name>/issues/<n>`: the label question
+# (`--jq '...join(",")'`, answered from `$STUB_DIR/<n>.labels`) and the affected-version question
+# (`--jq .body`, answered from `$STUB_DIR/<n>.body`). Either is empty when its file is absent, which
+# is the real API's answer for an unlabelled issue and an empty body.
 if [[ "$1" == "api" ]]; then
   number="${2##*/}"
+  case "$*" in
+    *".body"*)
+      if [[ -f "${STUB_DIR:-}/$number.body" ]]; then
+        cat "${STUB_DIR}/$number.body"
+      fi
+      exit 0
+      ;;
+  esac
   if [[ -f "${STUB_DIR:-}/$number.labels" ]]; then
     cat "${STUB_DIR}/$number.labels"
   fi
@@ -61,18 +70,23 @@ chmod +x "$work/bin/gh"
 
 fail=0
 run() {
-  local name=$1 headref=$2 prbody=$3 labels=$4 want_status=$5 want_text=$6
+  local name=$1 headref=$2 prbody=$3 labels=$4 want_status=$5 want_text=$6 docs=${7:-}
   local out=$work/out-$name status stubdir
   : > "$out"
   stubdir=$work/labels-$name
   rm -rf "$stubdir"
   mkdir -p "$stubdir"
-  # `labels` is `n=names;n=names`, the label list of every issue the branch may name.
-  local entry
+  # `labels` is `n=names;n=names`, the label list of every issue the branch may name; `docs` is the
+  # space-separated numbers whose issue form says `docs` and nothing else.
+  local entry number
   while IFS= read -r -d ';' entry; do
     [[ -n "$entry" ]] || continue
     printf '%s' "${entry#*=}" > "$stubdir/${entry%%=*}.labels"
   done <<< "${labels};"
+  for number in $docs; do
+    printf '### Kind\n\nBug\n\n### Affected Minecraft versions\n\ndocs\n\n### Description\n\ntypo\n' \
+      > "$stubdir/$number.body"
+  done
   STUB_DIR="$stubdir" REPO=acme/widget HEAD_REF="$headref" BODY="$prbody" NUMBER=7 \
     PATH="$work/bin:$PATH" bash "$step" > "$work/log-$name" 2>&1
   status=$?
@@ -99,6 +113,8 @@ run "an untagged issue blocks" "development-issue-42" "" "42=bug,unaddressed" 1 
 run "one untagged issue blocks" "development-issue-42+43" "" "42=Bug/minor;43=bug" 1 "#43"
 run "an issue with no labels at all" "development-issue-42" "" "42=" 1 "#42"
 run "no issue named" "development" "" "" 1 "names no issue"
+run "a docs issue needs no label" "development-issue-77" "" "77=unaddressed" 0 "" "77"
+run "a docs issue does not excuse a bug" "development-issue-42+77" "" "42=bug;77=unaddressed" 1 "#42" "77"
 
 if (( fail )); then
   exit 1

@@ -552,6 +552,22 @@ bump_case "a major beside a patch" \
 refuse_case "an untagged issue" '[{"number": 12, "title": "x", "labels": [{"name": "bug"}]}]' '#12' || fail=1
 refuse_case "no issue at all" '[]' 'no open issue is marked fixed-in-dev' || fail=1
 
+# A `docs` issue touches no Minecraft version, so nothing a script can call changes: it needs no
+# label, decides no number, and a release that would ship nothing else has nothing to release.
+refuse_case "a docs-only release" \
+  '[{"number": 12, "title": "x", "labels": [{"name": "unaddressed"}], "body": "### Affected Minecraft versions\n\ndocs"}]' \
+  'ships a change' || fail=1
+bump_case "a docs issue beside a bug fix" \
+  '[{"number": 12, "title": "x", "labels": [{"name": "unaddressed"}], "body": "### Affected Minecraft versions\n\ndocs"},{"number": 13, "title": "y", "labels": [{"name": "Bug/minor"}], "body": "### Affected Minecraft versions\n\n1.19.2"}]' \
+  4.0.2 patch || fail=1
+
+# The promotion lists what it ships, which is the shipping issues and not the docs one riding along.
+shipped=$(jq -c '[.issues[].number]' /tmp/plan.json 2>/dev/null || true)
+if [[ "$shipped" != '[13]' ]]; then
+  echo "::error::the plan carries $shipped as the shipped issues, expected [13]: a docs issue decides nothing" >&2
+  fail=1
+fi
+
 if (( fail )); then
   exit 1
 fi
