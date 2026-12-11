@@ -1,6 +1,10 @@
 {"name":"unaddressed","color":"fbca04","description":"Nothing has happened to this issue yet"}
 {"name":"fixed-in-dev","color":"0e8a16","description":"Fixed on development; ships with the next release"}
 {"name":"resolved","color":"8250df","description":"Fixed and shipped; the issue closed at its release"}
+{"name":"Bug/major","color":"b60205","description":"Fixing it changes what a script can rely on; the next major version"}
+{"name":"Bug/minor","color":"d73a4a","description":"Broken behaviour fixed; nothing a script relies on changes"}
+{"name":"Enhancement/major","color":"1d76db","description":"Breaks a script that is not updated with it; the next major version"}
+{"name":"Enhancement/minor","color":"a2eeef","description":"New API or capability; existing scripts keep working"}
 {"name":"bug","color":"d73a4a","description":"Something is broken"}
 {"name":"enhancement","color":"a2eeef","description":"New capability or improvement"}
 {"name":"documentation","color":"0075ca","description":"Docs, comments or examples"}

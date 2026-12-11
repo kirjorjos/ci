@@ -125,6 +125,14 @@ if mode == "release":
         sys.exit(0 if os.environ.get("FAKE_RELEASE_EXISTS") == "1" else 1)
     die(f"unsupported release command {argv[:1]}")
 
+if mode == "issue":
+    # The issues a release ships, which is where the bump comes from. `--label fixed-in-dev` and
+    # `--state open` are the step's own questions; the answer is the whole list it asked for.
+    if argv and argv[0] == "list":
+        sys.stdout.write(os.environ.get("FAKE_ISSUES", "[]") + "\n")
+        sys.exit(0)
+    die(f"unsupported issue command {argv[:1]}")
+
 if mode == "pr":
     command = argv[0] if argv else ""
     if command == "list":
@@ -230,8 +238,8 @@ chmod +x "$work/bin/gh" "$work/bin/git"
 cp /tmp/plan.json "$state/plan-before.json" 2> /dev/null || true
 out=$(cd "$work" && env \
   REPO=acme/widget \
-  BUMP=major \
   DRY_RUN=false \
+  FAKE_ISSUES='[{"number": 12, "title": "x", "labels": [{"name": "Enhancement/major"}]}]' \
   GH_TOKEN=stub-default-token \
   APP_TOKEN=stub-app-token \
   FAKE_STATE="$state" \
@@ -311,8 +319,8 @@ PY
 : > "$state/calls.jsonl"
 out=$(cd "$work" && env \
   REPO=acme/widget \
-  BUMP=major \
   DRY_RUN=false \
+  FAKE_ISSUES='[{"number": 12, "title": "x", "labels": [{"name": "Enhancement/major"}]}]' \
   GH_TOKEN=stub-default-token \
   APP_TOKEN=stub-app-token \
   FAKE_STATE="$state" \
@@ -366,8 +374,8 @@ printf 'minecheck.version=5.0.0\n' > "$state/gradle.properties"
 rm -f /tmp/plan.json
 out=$(cd "$work" && env \
   REPO=acme/widget \
-  BUMP=major \
   DRY_RUN=false \
+  FAKE_ISSUES='[{"number": 12, "title": "x", "labels": [{"name": "Enhancement/major"}]}]' \
   GH_TOKEN=stub-default-token \
   APP_TOKEN=stub-app-token \
   FAKE_STATE="$state" \
@@ -419,8 +427,8 @@ PY
 rm -f /tmp/plan.json
 out=$(cd "$work" && env \
   REPO=acme/widget \
-  BUMP=major \
   DRY_RUN=false \
+  FAKE_ISSUES='[{"number": 12, "title": "x", "labels": [{"name": "Enhancement/major"}]}]' \
   GH_TOKEN=stub-default-token \
   APP_TOKEN=stub-app-token \
   FAKE_STATE="$state" \
@@ -460,3 +468,91 @@ if problems:
     sys.exit(1)
 print("tagged ok: a tag with no release resumes publishing instead of colliding")
 PY
+
+# ── The bump comes from the labels the issues carry, not from a dispatch input ─────────────────
+#
+# A release with a choice of patch/minor/major asks the person dispatching to remember what merged.
+# The issues already say it: `Enhancement/major` or `Bug/major` is major, a new capability that only
+# adds to the API is minor, and bugs alone are a patch. An issue carrying none of the four is a
+# release that cannot be numbered, so the dispatch refuses and names it.
+label_issue() {
+  printf '[{"number": 12, "title": "x", "labels": [{"name": "%s"}]}]' "$1"
+}
+
+bump_case() {
+  local name=$1 issues=$2 want=$3 want_bump=$4
+  rm -f /tmp/plan.json
+  local out status got
+  out=$(cd "$work" && env \
+    REPO=acme/widget \
+    DRY_RUN=true \
+    GH_TOKEN=stub-default-token \
+    APP_TOKEN=stub-app-token \
+    FAKE_STATE="$state" \
+    FAKE_ISSUES="$issues" \
+    PATH="$work/bin:$PATH" \
+    python3 "$prepare" 2>&1)
+  status=$?
+  if (( status != 0 )); then
+    echo "::error::$name: the prepare step exited $status" >&2
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  got=$(jq -r .version /tmp/plan.json 2>/dev/null || true)
+  if [[ "$got" != "$want" ]]; then
+    echo "::error::$name: planned $got, wanted $want" >&2
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  got=$(jq -r .bump /tmp/plan.json 2>/dev/null || true)
+  if [[ "$got" != "$want_bump" ]]; then
+    echo "::error::$name: planned a $got, wanted a $want_bump (the plan says so too)" >&2
+    return 1
+  fi
+  echo "ok $name plans $want"
+}
+
+refuse_case() {
+  local name=$1 issues=$2 want=$3
+  rm -f /tmp/plan.json
+  local out status
+  out=$(cd "$work" && env \
+    REPO=acme/widget \
+    DRY_RUN=true \
+    GH_TOKEN=stub-default-token \
+    APP_TOKEN=stub-app-token \
+    FAKE_STATE="$state" \
+    FAKE_ISSUES="$issues" \
+    PATH="$work/bin:$PATH" \
+    python3 "$prepare" 2>&1)
+  status=$?
+  if (( status == 0 )); then
+    echo "::error::$name: the prepare step went ahead on a release it cannot number" >&2
+    return 1
+  fi
+  if ! grep -qF "$want" <<<"$out"; then
+    echo "::error::$name: the refusal did not say '$want'" >&2
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  echo "ok $name refuses"
+}
+
+fail=0
+bump_case "a breaking enhancement" "$(label_issue 'Enhancement/major')" 5.0.0 major || fail=1
+bump_case "a breaking fix" "$(label_issue 'Bug/major')" 5.0.0 major || fail=1
+bump_case "a new API" "$(label_issue 'Enhancement/minor')" 4.1.0 minor || fail=1
+bump_case "a bug fix" "$(label_issue 'Bug/minor')" 4.0.2 patch || fail=1
+bump_case "a new API beside a bug fix" \
+  '[{"number": 12, "title": "x", "labels": [{"name": "Bug/minor"}]},{"number": 13, "title": "y", "labels": [{"name": "Enhancement/minor"}]}]' \
+  4.1.0 minor || fail=1
+bump_case "a major beside a patch" \
+  '[{"number": 12, "title": "x", "labels": [{"name": "Bug/minor"}]},{"number": 13, "title": "y", "labels": [{"name": "Enhancement/major"}]}]' \
+  5.0.0 major || fail=1
+refuse_case "an untagged issue" '[{"number": 12, "title": "x", "labels": [{"name": "bug"}]}]' '#12' || fail=1
+refuse_case "no issue at all" '[]' 'no open issue is marked fixed-in-dev' || fail=1
+
+if (( fail )); then
+  exit 1
+fi
+echo "bump ok: the four labels decide patch, minor and major; an untagged release is refused"

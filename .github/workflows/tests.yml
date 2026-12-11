@@ -79,8 +79,13 @@ jobs:
       - name: Wait for the promotion's checks before the release merges
         run: bash mc-mods-stonecutter/tests/release-promotion.sh
 
-      - name: Bump from the last tag and start the promotion's suite
-        run: bash mc-mods-stonecutter/tests/release-bump.sh
+      # The number a release takes is not chosen at dispatch any more: it is derived from the four
+      # labels the shipping issues carry, and a gate says so on the pull request that ships them.
+      - name: Derive the bump from the issues, and require their labels
+        run: |
+          set -euo pipefail
+          bash mc-mods-stonecutter/tests/release-bump.sh
+          bash mc-mods-stonecutter/tests/pr-labels.sh
 
       # A grant whose pull request moved on has to free the line itself - the lease is hours away
       # and the scheduler only ticks when GitHub feels like it. And a Gradle run that could not

@@ -95,6 +95,52 @@ jobs:
           echo "::error::the shared PR rules check never appeared; kirjorjos/ci is not dispatching 'rules' for this repository"
           exit 1
 
+      # The release number is derived from the labels of the issues a release ships, so an issue
+      # that carries none of the four is a branch that cannot be released. This is the cheap place
+      # to say so: the gate below is red until a label is added, and adding one re-runs this on the
+      # `labeled` event's next pull request push - nothing is closed, and no suite is wasted on a
+      # branch that cannot ship.
+      - name: Require a release label on every issue this branch closes
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BODY: ${{ github.event.pull_request.body }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          RELEASE_LABELS=("Enhancement/major" "Bug/major" "Enhancement/minor" "Bug/minor")
+          # The branch names the issues it closes (`development-issue-<n>[+<m>...]`); a body
+          # reference is the fallback for a branch whose name has no issue in it.
+          issues="$(sed -n 's|^\(.*/\)\{0,1\}development-issue-\([0-9][0-9]*\(+[0-9][0-9]*\)*\)$|\2|p' <<<"$HEAD_REF" | head -1)"
+          if [[ -z "$issues" ]]; then
+            issues="$(grep -oE '#[0-9]+' <<<"${BODY:-}" | head -1 | tr -d '#' || true)"
+          fi
+          if [[ -z "${issues:-}" ]]; then
+            echo "::error::pull request #$NUMBER names no issue, so no label can decide the release it ships in"
+            exit 1
+          fi
+          missing=()
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            names="$(gh api "repos/$REPO/issues/$issue" \
+              --jq '[.labels[]? | if type == "object" then .name else . end] | join(",")' 2> /dev/null || true)"
+            labelled=false
+            for label in "${RELEASE_LABELS[@]}"; do
+              if [[ ",$names," == *",$label,"* ]]; then
+                labelled=true
+                break
+              fi
+            done
+            if [[ "$labelled" != true ]]; then
+              missing+=("#$issue")
+            fi
+          done < <(tr '+' '\n' <<<"$issues")
+          if (( ${#missing[@]} )); then
+            echo "::error::${missing[*]} carries none of ${RELEASE_LABELS[*]}. The release number is derived from those labels, so the issue cannot ship without one. Label the issue, then re-run this workflow: a label on the issue starts no pull request run of its own"
+            exit 1
+          fi
+          echo "Every issue this branch closes carries a release label."
+
       - name: Mint an app token
         id: app
         uses: actions/create-github-app-token@v2

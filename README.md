@@ -37,7 +37,7 @@ is overwritten on each sync, so a consumer's copy is never the place to make a c
 | `pr-validation.yml` | a pull request's matrix: wait for the shared rules verdict, take this version line's slot, run the shared `matrix` type on the head, hand the slot back, and report the `Merge gate` check a ruleset requires. In the stonecutter product the matrix runs the nodes of the versions the pull request's issue names, and a `*/main` promotion runs the whole tree instead of skipping |
 | `pr-screenshot-comment.yml` | the mismatch table and its required check, once a validation run finishes |
 | `post-merge-screenshot-sync.yml` | the post-merge chore: write the merged run's captures into `tests/baselines/` and comment the source issue |
-| `release.yml` | the release loop: in the stonecutter product it bumps `minecheck.version` in `gradle.properties`, opens the `development` -> `main` promotion, waits for the promotion's full-tree suite, merges, tags `v<version>`, builds every node and publishes exactly the staged set (checked against `versions.json` x the metadata's name format); the version-branches copy of the row still releases one `<version>` line at a time |
+| `release.yml` | the release loop: in the stonecutter product it derives patch/minor/major from the shipped issues' labels, bumps `minecheck.version` in `gradle.properties`, opens the `development` -> `main` promotion, waits for the promotion's full-tree suite, merges, tags `v<version>`, builds every node and publishes exactly the staged set (checked against `versions.json` x the metadata's name format); the version-branches copy of the row still releases one `<version>` line at a time |
 
 Nothing under a consumer's `.github/workflows/` is hand-written any more, and a file edited there is
 overwritten on the next sync. What used to differ between version lines is now either metadata (the
@@ -254,6 +254,29 @@ The third belongs to `release.yml` rather than to a type: a promotion into `main
 dispatcher with no types at all, and the release is the one step that knows which tag carried the
 fix. It closes every open issue marked `fixed-in-dev`, swaps the tag for `resolved`, and comments
 the version it shipped in, so the labels are the record of what a release carried.
+
+### What an issue ships as
+
+Four labels say how big a change is, and they are chosen by hand - nothing applies them. They are
+the only input a release's number has, which is why nothing else may stand in for one:
+
+| Label | Means | An unchanged script, after updating |
+|---|---|---|
+| `Enhancement/major` | a change to what a script can rely on | breaks |
+| `Bug/major` | a bug whose fix changes what a script can rely on | breaks |
+| `Enhancement/minor` | a new API or capability; nothing existing changes | keeps working, gains the new call |
+| `Bug/minor` | broken behaviour fixed | keeps working |
+
+A `development` pull request has to close issues that all carry one of them: `pr-validation` reads
+the numbers out of the branch (or the body, for a branch that names none) and fails the required
+`Merge gate` while any issue has none. The pull request is not closed for it - nothing merges until
+it says how big it is - and the failure says to label the issue and re-run, because a label on the
+issue starts no run of the pull request's own.
+
+The release derives its number the same way, from the open `fixed-in-dev` issues: **major** if any
+issue is major, **minor** if any is `Enhancement/minor`, **patch** when every one is `Bug/minor`.
+There is no patch/minor/major choice at dispatch any more, and a dispatch refuses - naming every
+offending issue - while one carries none of the four, or while nothing is `fixed-in-dev` to release.
 
 `scripts/backfill-issue-labels.sh` applies the same decision to the issues that existed before the
 type did, from the repository itself: a commit on `development` saying `Fixes #<n>` makes an issue

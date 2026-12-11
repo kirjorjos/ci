@@ -117,6 +117,15 @@ if mode == "run":
     sys.stdout.write("[]\n")
     sys.exit(0)
 
+if mode == "issue":
+    # One bug fix is shipping, which is what makes this a patch bump of 0.0.5.
+    if argv and argv[0] == "list":
+        sys.stdout.write(
+            '[{"number": 12, "title": "x", "labels": [{"name": "Bug/minor"}]}]\n'
+        )
+        sys.exit(0)
+    die(f"unsupported issue command {argv[:1]}")
+
 if mode == "pr":
     command = argv[0] if argv else ""
     if command == "list":
@@ -213,7 +222,6 @@ chmod +x "$work/bin/gh" "$work/bin/git"
 
 out=$(cd "$work" && env \
   REPO=acme/widget \
-  BUMP=patch \
   DRY_RUN=false \
   GH_TOKEN=stub-default-token \
   APP_TOKEN=stub-app-token \
