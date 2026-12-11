@@ -43,7 +43,7 @@ fi
 # same step as any comment CI leaves - including the rejection below.
 if [[ -n "$LABEL_ON_OPEN" && "${EVENT_ACTION-}" == 'opened' ]]; then
   gh label create "$LABEL_ON_OPEN" --repo "$REPO" --color fbca04 \
-    --description 'CI has not commented on this issue yet' --force > /dev/null
+    --description 'Nothing has happened to this issue yet' --force > /dev/null
   gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label "$LABEL_ON_OPEN" > /dev/null
 fi
 

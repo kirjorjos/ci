@@ -25,6 +25,10 @@ on:
     branches:
       - "*/development"
       - "*/main"
+  # A branch existing is the first thing that happens to an issue, and it is not something a check can
+  # judge - `issue-labels` reads it to take the issue's `unaddressed` tag off. Tags fire this too and
+  # are ignored by the type, which gates on `ref_type`.
+  create:
   issues:
     types: [opened, reopened, edited]
   issue_comment:

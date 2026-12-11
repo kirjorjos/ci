@@ -223,14 +223,41 @@ dispatcher runs on all of them: `screenshots`, `lifecycle` and `scripts` only st
 
 `issues/version-check` validates the affected-version field against the repository's
 `<version>/development` branches, applies `versions/<mc>`, and closes an issue naming a line that
-does not exist. It also applies `unaddressed` on `opened`, so the tag means "CI has not said
-anything yet".
+does not exist. It also applies `unaddressed` on `opened`, so the tag means "nothing has happened
+to this issue yet".
 
 `issues/confirm-version` labels an issue when a **collaborator** comments `Confirmed in <version>`
 (comma-separated for several). The association is read from the event payload, so it needs no extra
 API scope and a stranger's comment is ignored without a lookup. A version with no development
 branch is skipped and reported in the step summary rather than labelled. Either action clears
 `unaddressed`, because CI has now said something about the issue.
+
+### Issue lifecycle labels
+
+Three labels record where an issue is. Each one is applied by an event, never inferred from the
+branch list, so an issue says what has actually happened to it:
+
+| Label | Applied | Taken off |
+|---|---|---|
+| `unaddressed` | the issue opens (`version-check`) | a branch named `development-issue-<n>` is created, a pull request for it opens, or CI comments on the issue |
+| `fixed-in-dev` | that pull request merges into `development` (`issue-labels`) | the release that carries the fix to `main` |
+| `resolved` | that release closes the issue (`release.yml`) | never - a shipped fix stays shipped |
+
+`issue-labels` is the type behind the first two. It reads the issue numbers out of the branch name
+(`development-issue-42+57`) and out of the pull request body's `Fixes`/`Closes`/`Resolves`
+keywords, and warns rather than writes when a number names a pull request or nothing at all. The
+branch case needs the entry workflow's `create` trigger, because a branch existing is not something
+a pull request event reports.
+
+The third belongs to `release.yml` rather than to a type: a promotion into `main` is answered by the
+dispatcher with no types at all, and the release is the one step that knows which tag carried the
+fix. It closes every open issue marked `fixed-in-dev`, swaps the tag for `resolved`, and comments
+the version it shipped in, so the labels are the record of what a release carried.
+
+`scripts/backfill-issue-labels.sh` applies the same decision to the issues that existed before the
+type did, from the repository itself: a commit on `development` saying `Fixes #<n>` makes an issue
+`fixed-in-dev`, the same commit inside the release tag makes it `resolved`, and an issue with
+neither is left alone. It reopens nothing that was closed as not planned.
 
 ### Script coverage
 

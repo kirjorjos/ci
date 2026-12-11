@@ -324,7 +324,7 @@ jobs:
               echo "Commented #$issue: $body"
             fi
 
-            # `unaddressed` means "CI has not commented on this issue yet", so it comes off in the
+            # `unaddressed` means "nothing has happened to this issue yet", so it comes off in the
             # same step as the comment - including on a re-run that found the comment already there,
             # since the tag must not survive a run that had already spoken. Idempotent: an issue
             # carrying no such label is not an error.

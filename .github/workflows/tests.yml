@@ -66,6 +66,11 @@ jobs:
             bash "$product/tests/issue-versions.sh"
           done
 
+      # The labels that say where an issue is: the branch takes `unaddressed` off, the merge marks
+      # `fixed-in-dev`. Which number either names is parsed from text a person wrote.
+      - name: Put an issue on the label its branch and merge give it
+        run: bash mc-mods-stonecutter/tests/issue-labels.sh
+
       # The suite sweep decides its own nodes and tasks from what is in the tree, and both probes
       # read the shared scripts tree plus a version's overlay.
       - name: Decide a suite sweep's nodes and tasks
