@@ -119,6 +119,8 @@ run() {
 # The tree's node list is `versions.json`: a version it has no node for is rejected, and one it lists
 # is labelled without asking for a branch that does not exist.
 TREE='{"versions":["1.19.2-forge:1.19.2:versions/1.19.2-forge/build.gradle.kts","1.19.2-fabric:1.19.2:versions/1.19.2-fabric/build.gradle.kts"]}'
+# Two Minecraft lines, so `all` is visibly an expansion rather than a synonym for the one version.
+TREE_TWO='{"versions":["1.19.2-forge:1.19.2:versions/1.19.2-forge/build.gradle.kts","1.20.1-fabric:1.20.1:versions/1.20.1-fabric/build.gradle.kts"]}'
 NO_NODES='{"versions":[]}'
 # A `docs` issue is complete on its own, and must not be closed for naming no version.
 run "docs only, no nodes" "docs" "$NO_NODES" "" 0 "versions=docs" "" "issue close"
@@ -130,10 +132,17 @@ run "docs beside a version" "docs, 1.19.2" "$TREE" "" 0 "versions=docs 1.19.2" \
 # The existing verdicts stay: a version with no node and a value that is not a version are rejected.
 run "unknown version" "1.99" "$TREE" "" 0 "closed=true" "issue close" ""
 run "not a version" "foo" "$TREE" "" 0 "closed=true" "issue close" ""
+# `all` is every version with a node: the issue is labelled exactly as if it had listed the tree's
+# versions, and mixed with one of them it labels that version once rather than twice.
+run "all expands to the tree" "all" "$TREE_TWO" "" 0 "versions=1.19.2 1.20.1" "versions/1.20.1" "issue close"
+run "all beside a version" "all, 1.20.1" "$TREE_TWO" "" 0 "versions=1.19.2 1.20.1" "versions/1.19.2" "issue close"
+# A tree with no nodes has nothing to expand, so `all` fails the job the way a real version with no
+# node list does, instead of closing the issue.
+run "all with no nodes" "all" "$NO_NODES" "" 1 "" "" "issue close"
 # Opting out restores the strict answer, which is what a product with no no-test scope wants.
 run "opted out" "docs" "$NO_NODES" __empty__ 0 "closed=true" "issue close"
 
 if (( fail )); then
   exit 1
 fi
-echo "the affected-version field accepts docs beside real versions"
+echo "the affected-version field accepts docs beside real versions, and all as the whole tree"

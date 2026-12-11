@@ -6,7 +6,8 @@ body:
     attributes:
       value: |
         Thanks for filing an issue. The **Affected Minecraft versions** field is checked
-        automatically; versions the tree has no node for are rejected. A change that
+        automatically; versions the tree has no node for are rejected. `all` means every version the
+        tree has a node for. A change that
         touches no Minecraft version at all - documentation, tooling - names `docs` instead, which
         runs the formatting gate but no node's suites.
   - type: dropdown
@@ -29,7 +30,7 @@ body:
     id: affected-versions
     attributes:
       label: Affected Minecraft versions
-      description: Comma-separated, e.g. `1.19.2, 1.20.1`. Only versions `versions.json` lists a node for are accepted; `docs` means the change touches no Minecraft version.
+      description: Comma-separated, e.g. `1.19.2, 1.20.1`, or `all` for every version the tree has a node for. Only versions `versions.json` lists a node for are accepted; `docs` means the change touches no Minecraft version.
       placeholder: "1.19.2"
     validations:
       required: true

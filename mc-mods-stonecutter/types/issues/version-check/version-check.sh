@@ -9,6 +9,11 @@
 # answer for a change that touches no version at all, so it needs no branch, gets no `versions/<mc>`
 # label, and satisfies the field on its own.
 #
+# `all` is the opposite scope: every version the tree has a node for. It is accepted as a word of its
+# own and expanded before the node check, so the issue ends up labelled exactly as if it had listed
+# the tree's versions, and the pull request's scope step (`all` there means "the whole tree") agrees
+# with the label set. A tree with no nodes has nothing to expand, which stays an error.
+#
 # An issue naming a line that does not exist cannot be worked, so it is commented, closed and
 # tagged addressed in the same step. That closure is deliberate, not a failure: the job exits 0.
 set -euo pipefail
@@ -123,11 +128,12 @@ no_test_example=$(head -1 <<<"$no_test")
 bad=()
 for token in "${requested[@]}"; do
   [[ "$token" =~ $VERSION_RE ]] && continue
+  [[ "$token" == 'all' ]] && continue
   grep -qxF -- "$token" <<<"$no_test" || bad+=("$token")
 done
 if (( ${#bad[@]} > 0 )); then
   quoted=$(printf '`%s`, ' "${bad[@]}")
-  reject "Not a valid Minecraft version list: ${quoted%, }. Use comma-separated versions like \`1.19.2, 1.20.1\`, or \`${no_test_example}\` for a change that touches no Minecraft version."
+  reject "Not a valid Minecraft version list: ${quoted%, }. Use comma-separated versions like \`1.19.2, 1.20.1\`, \`all\` for every version the tree has a node for, or \`${no_test_example}\` for a change that touches no Minecraft version."
 fi
 
 # Only a real version has to have a branch. A field naming nothing but no-test values is complete on
@@ -139,6 +145,20 @@ done
 if (( ${#real[@]} > 0 )); then
   [[ -n "$known" ]] ||
     fail "$REPO has no versions.json node list and no versions input was given"
+
+  # `all` is every version with a node, expanded here so the issue is labelled exactly as if it had
+  # listed them, and so a mixed `all, 1.19.2` dedupes rather than labelling that version twice.
+  expanded=()
+  for version in "${real[@]}"; do
+    if [[ "$version" == 'all' ]]; then
+      while IFS= read -r each; do
+        [[ -n "$each" ]] && expanded+=("$each")
+      done <<<"$known"
+    else
+      expanded+=("$version")
+    fi
+  done
+  mapfile -t real < <(printf '%s\n' "${expanded[@]}" | awk 'NF && !seen[$0]++')
 
   unknown=()
   for version in "${real[@]}"; do
@@ -156,7 +176,19 @@ for version in "${real[@]}"; do
   gh issue edit "$ISSUE_NUMBER" --repo "$REPO" --add-label "versions/$version" > /dev/null
 done
 
-labelled="${requested[*]}"
+# The output names the versions that were actually labelled, so `all` reads back as the tree's
+# versions rather than as the word, which is what a caller comparing against `versions/<mc>` expects.
+labelled_values=()
+for token in "${requested[@]}"; do
+  if [[ "$token" == 'all' ]]; then
+    while IFS= read -r each; do
+      [[ -n "$each" ]] && labelled_values+=("$each")
+    done <<<"$known"
+  else
+    labelled_values+=("$token")
+  fi
+done
+labelled=$(printf '%s\n' "${labelled_values[@]}" | awk 'NF && !seen[$0]++' | paste -sd' ' -)
 echo "#$ISSUE_NUMBER affects $labelled"
 {
   echo "versions=$labelled"
