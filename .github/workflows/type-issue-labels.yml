@@ -57,6 +57,25 @@ jobs:
           branch: ${{ github.event.pull_request.head.ref }}
           pr-body: ${{ github.event.pull_request.body }}
 
+  # A closed issue has had something happen to it, whatever its history says, so `unaddressed` - the
+  # tag that means nothing has - cannot survive the close. Issues closed without CI ever commenting
+  # kept both labels until this existed.
+  closed:
+    name: Issue closed
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take unaddressed off the issue that closed
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: closed
+          issue-number: ${{ github.event.issue.number }}
+
   merged:
     name: Pull request merged into development
     if: >-

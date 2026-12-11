@@ -30,8 +30,10 @@ on:
       # is how that was found out. The first push to a branch is the same moment, so the type that
       # takes an issue's `unaddressed` tag off reads it from `push` and gates on the branch name.
       - "development-issue-*"
+  # `closed` is here for the types that record state rather than judge it (`issue-labels`: the
+  # issue's `unaddressed` tag cannot outlive the close). The judging type gates on the other three.
   issues:
-    types: [opened, reopened, edited]
+    types: [opened, reopened, edited, closed]
   issue_comment:
     types: [created]
 permissions:

@@ -239,7 +239,7 @@ branch list, so an issue says what has actually happened to it:
 
 | Label | Applied | Taken off |
 |---|---|---|
-| `unaddressed` | the issue opens (`version-check`) | a branch named `development-issue-<n>` is created, a pull request for it opens, or CI comments on the issue |
+| `unaddressed` | the issue opens (`version-check`) | a push to a branch named `development-issue-<n>`, a pull request for it opening, CI commenting, or the issue closing |
 | `fixed-in-dev` | that pull request merges into `development` (`issue-labels`) | the release that carries the fix to `main` |
 | `resolved` | that release closes the issue (`release.yml`) | never - a shipped fix stays shipped |
 
