@@ -20,7 +20,9 @@ version per branch. They are frozen — a fix goes to `development` and reaches 
 
 The issue form's **Affected Minecraft versions** field is validated against the versions that have a
 `development` branch. An issue naming a version that does not exist is closed automatically — open a
-new one naming a supported version rather than editing it back.
+new one naming a supported version rather than editing it back. `all` is accepted and means every
+version the tree has a node for: the issue is labelled with all of them, and its pull request runs
+the whole matrix.
 
 ## Pull requests
 

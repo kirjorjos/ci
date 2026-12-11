@@ -2,7 +2,8 @@ name: Issue version check
 description: >-
   Validates the issue form's affected-version field against the versions the repository's
   `versions.json` lists a node for, applies the `versions/<mc>` labels, and closes an issue whose
-  versions cannot be worked.
+  versions cannot be worked. `all` stands for every version the tree has a node for and is
+  expanded to that list before labelling.
   Applies the `unaddressed` tag on open, so the tag means "CI has not said anything yet".
 inputs:
   repo:
