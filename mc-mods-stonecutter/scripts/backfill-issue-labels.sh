@@ -137,6 +137,17 @@ fixed=0
 required=0
 while IFS=$'\t' read -r number state reason; do
   [[ -n "$number" ]] || continue
+  # `gh` reports OPEN/CLOSED and COMPLETED/NOT_PLANNED in caps; one case here, not two.
+  state=$(tr '[:upper:]' '[:lower:]' <<<"$state")
+  reason=$(tr '[:lower:]' '[:upper:]' <<<"$reason")
+
+  # A not-planned close is a decision, not a missing fix: hand-filed duplicates, scope calls and the
+  # issues a mis-firing closer took out are left exactly as they are.
+  if [[ "$state" == 'closed' && "$reason" == 'NOT_PLANNED' ]]; then
+    left_alone=$(( left_alone + 1 ))
+    continue
+  fi
+
   sha=$(awk -v n="$number" -F'\t' '$1 == n { print $2; exit }' <<<"$fixes")
 
   if [[ -n "$sha" ]] && is_shipped "$sha"; then
