@@ -21,10 +21,12 @@ PR_BODY="${PR_BODY-}"
 PENDING_LABEL="${PENDING_LABEL-unaddressed}"
 FIXED_LABEL="${FIXED_LABEL-fixed-in-dev}"
 
+ISSUE_NUMBER="${ISSUE_NUMBER-}"
+
 case "$MODE" in
-  branch | merged) ;;
+  branch | merged | closed) ;;
   *)
-    echo "::error::unknown mode: $MODE (expected branch or merged)"
+    echo "::error::unknown mode: $MODE (expected branch, merged or closed)"
     exit 1
     ;;
 esac
@@ -46,12 +48,17 @@ issues_from_body() {
     | grep -oE '[0-9]+' || true
 }
 
-mapfile -t issues < <(
-  {
-    issues_from_branch "$BRANCH"
-    issues_from_body "$PR_BODY"
-  } | awk 'NF && !seen[$0]++'
-)
+# A close names its issue instead of shipping a branch to read it from.
+if [[ -n "$ISSUE_NUMBER" ]]; then
+  issues=("$ISSUE_NUMBER")
+else
+  mapfile -t issues < <(
+    {
+      issues_from_branch "$BRANCH"
+      issues_from_body "$PR_BODY"
+    } | awk 'NF && !seen[$0]++'
+  )
+fi
 
 if (( ${#issues[@]} == 0 )); then
   echo "no issue named by '$BRANCH' or the pull request body; nothing to label"
@@ -80,15 +87,22 @@ for n in "${issues[@]}"; do
   fi
   state=$(jq -r '.state // "unknown"' <<<"$issue")
 
-  if [[ "$MODE" == 'merged' ]]; then
-    ensure_label "$FIXED_LABEL" 0e8a16 'Fixed on development; ships with the next release'
-    gh issue edit "$n" --repo "$REPO" --add-label "$FIXED_LABEL" > /dev/null
-    take_pending_off "$n"
-    echo "#$n ($state) is fixed on development: $FIXED_LABEL"
-  else
-    take_pending_off "$n"
-    echo "#$n ($state) has a branch: $PENDING_LABEL removed"
-  fi
+  case "$MODE" in
+    merged)
+      ensure_label "$FIXED_LABEL" 0e8a16 'Fixed on development; ships with the next release'
+      gh issue edit "$n" --repo "$REPO" --add-label "$FIXED_LABEL" > /dev/null
+      take_pending_off "$n"
+      echo "#$n ($state) is fixed on development: $FIXED_LABEL"
+      ;;
+    closed)
+      take_pending_off "$n"
+      echo "#$n ($state) is closed: $PENDING_LABEL removed"
+      ;;
+    *)
+      take_pending_off "$n"
+      echo "#$n ($state) has a branch: $PENDING_LABEL removed"
+      ;;
+  esac
   touched+=" $n"
 done
 

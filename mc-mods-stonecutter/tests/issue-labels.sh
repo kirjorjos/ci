@@ -134,5 +134,29 @@ reject 'a non-conforming branch names no issue' 'issue edit 42'
 run branch 'development-issue-42' '' $'42'
 want 'a conforming branch is still read' 'issue edit 42 --repo acme/widget --remove-label unaddressed'
 
+# A close names its issue instead of shipping a branch to read it from, and the only tag it may take
+# off is the one that says nothing has happened - the issue is closed, so something has.
+: > "$log"
+env -i \
+  PATH="$work/bin:$PATH" \
+  FAKE_GH_LOG="$log" \
+  FAKE_GH_ISSUES=$'42' \
+  FAKE_GH_STATE=closed \
+  REPO=acme/widget \
+  MODE=closed \
+  ISSUE_NUMBER=42 \
+  BRANCH='' \
+  PR_BODY='' \
+  GITHUB_OUTPUT=/dev/null \
+  bash "$script" > "$work/out" 2>&1 || {
+  echo "::error::$name/types/issue-labels exited non-zero for a close"
+  cat "$work/out"
+  failed=1
+}
+want 'a close takes unaddressed off the issue it names' \
+  'issue edit 42 --repo acme/widget --remove-label unaddressed'
+reject 'a close invents a fixed-in-dev' '--add-label fixed-in-dev'
+reject 'a close invents a resolved' '--add-label resolved'
+
 (( failed == 0 )) || exit 1
 echo "$name/tests/issue-labels.sh: all decisions hold"
