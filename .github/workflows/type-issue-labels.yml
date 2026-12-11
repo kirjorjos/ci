@@ -1,0 +1,72 @@
+name: Issue labels
+
+# Records where an issue is in its life, rather than leaving it to be inferred from the branch list:
+# `unaddressed` until a branch for it exists, `fixed-in-dev` once that branch is merged into
+# development, `resolved` when the release carrying it reaches main.
+#
+# The last step is not here. A promotion into main is a pull request whose base is main, and the
+# dispatcher answers that with no types at all, so `release.yml` closes the issues its tag ships.
+#
+# Dispatch runs on every consumer event, so each job gates on the one that produced it: a branch
+# being created, a pull request opening for it, that pull request merging into development.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  branch:
+    name: Branch carries an issue
+    if: >-
+      github.event_name == 'create' &&
+      github.event.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take unaddressed off the issues the branch names
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: branch
+          branch: ${{ github.event.ref }}
+
+  opened:
+    name: Pull request names an issue
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'development' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take unaddressed off the issues the pull request names
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: branch
+          branch: ${{ github.event.pull_request.head.ref }}
+          pr-body: ${{ github.event.pull_request.body }}
+
+  merged:
+    name: Pull request merged into development
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'development'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark the issues the pull request closes as fixed on development
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: merged
+          branch: ${{ github.event.pull_request.head.ref }}
+          pr-body: ${{ github.event.pull_request.body }}

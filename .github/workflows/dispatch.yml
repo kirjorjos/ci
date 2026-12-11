@@ -101,6 +101,19 @@ jobs:
     # single tree does not have.
     uses: kirjorjos/ci/.github/workflows/type-issues.yml@mc-mods-stonecutter/v1
 
+  # Where an issue is in its life, as labels: the branch takes `unaddressed` off, the merge into
+  # development marks it `fixed-in-dev`. The release closes it with `resolved`, which is not an
+  # event here - release.yml owns that end of it.
+  issue-labels:
+    name: Issue labels
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'issue-labels')
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: kirjorjos/ci/.github/workflows/type-issue-labels.yml@mc-mods-stonecutter/v1
+
   # The one type that runs on `pull_request_target` rather than `pull_request`: it comments on and
   # closes pull requests, which a fork's read-only token cannot do. It never checks the PR out.
   rules:

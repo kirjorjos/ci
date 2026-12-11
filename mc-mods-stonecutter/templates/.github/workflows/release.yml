@@ -998,3 +998,54 @@ jobs:
           else
             echo "::notice::$REPO registers no publish task; GitHub Packages is skipped"
           fi
+
+  # The release is what closes a fixed issue, and this is it: `development` carried the fix and
+  # `main` carries it now, so every open issue marked `fixed-in-dev` ships with this tag. Each gets
+  # the tag it landed in, its `fixed-in-dev` becomes `resolved`, and the issue closes - the label is
+  # the record of which issues a release actually carried, so nothing has to be guessed from a
+  # commit list afterwards.
+  #
+  # Idempotent by state rather than by a marker alone: an issue already closed is left closed, and a
+  # re-run only repairs the labels and skips the comment it already posted.
+  close-issues:
+    name: Close the issues this release fixes
+    needs: [prepare, publish]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PLAN: ${{ needs.prepare.outputs.plan }}
+    steps:
+      - name: Close every fixed-in-dev issue
+        run: |
+          set -euo pipefail
+          tag=$(jq -r .tag <<<"$PLAN")
+          [[ -n "$tag" && "$tag" != null ]] || { echo "::error::the plan has no tag"; exit 1; }
+          gh label create resolved --repo "$REPO" --color 8250df \
+            --description 'Fixed and shipped; the issue closed at its release' --force > /dev/null
+
+          mapfile -t issues < <(gh issue list --repo "$REPO" --label fixed-in-dev --state open \
+            --limit 200 --json number --jq '.[].number')
+          if (( ${#issues[@]} == 0 )); then
+            echo "no open issue is marked fixed-in-dev; nothing to close"
+            exit 0
+          fi
+
+          for n in "${issues[@]}"; do
+            marker="<!-- minecheck-released:$tag -->"
+            if gh api "repos/$REPO/issues/$n/comments?per_page=100" --paginate \
+                 --jq --arg m "$marker" '.[] | select((.body // "") | contains($m)) | .id' | grep -q .; then
+              echo "#$n already records $tag"
+            else
+              gh api -X POST "repos/$REPO/issues/$n/comments" \
+                -f body="$(printf '%s\n\n**Shipped in %s.** The fix is on `main` from this release.' "$marker" "$tag")" \
+                > /dev/null
+            fi
+            gh issue edit "$n" --repo "$REPO" --remove-label fixed-in-dev --add-label resolved > /dev/null
+            gh issue close "$n" --repo "$REPO" --reason completed > /dev/null
+            echo "#$n closed: shipped in $tag"
+          done
