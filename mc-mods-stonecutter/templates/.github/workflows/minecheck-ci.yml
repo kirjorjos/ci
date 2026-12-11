@@ -25,10 +25,11 @@ on:
     branches:
       - "*/development"
       - "*/main"
-  # A branch existing is the first thing that happens to an issue, and it is not something a check can
-  # judge - `issue-labels` reads it to take the issue's `unaddressed` tag off. Tags fire this too and
-  # are ignored by the type, which gates on `ref_type`.
-  create:
+      # A work branch is the first thing that happens to an issue, and there is no event for a branch
+      # being created - `create` is reported to nobody here, and a tag push that produced zero runs
+      # is how that was found out. The first push to a branch is the same moment, so the type that
+      # takes an issue's `unaddressed` tag off reads it from `push` and gates on the branch name.
+      - "development-issue-*"
   issues:
     types: [opened, reopened, edited]
   issue_comment:

@@ -2,9 +2,9 @@
 # Applies the labels that say where an issue is in its life.
 #
 # `unaddressed` means "nothing has happened to this issue yet". A branch named `development-issue-<n>`
-# is the first thing that happens to it, so creating that branch takes the tag off - on the branch
-# creation itself, and again when a pull request for it opens, because a branch can be pushed before
-# the pull request exists and a pull request can be retargeted after it.
+# is the first thing that happens to it, so the push that creates that branch takes the tag off - and
+# the pull request opening for it says the same thing again, because a pull request can be retargeted
+# and its body names an issue the branch name does not.
 #
 # The merge into `development` is what makes the fix real without shipping it, so that is when the
 # issue is marked `fixed-in-dev`. The last step - closing the issue with `resolved` - belongs to the
