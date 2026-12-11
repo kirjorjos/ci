@@ -246,8 +246,9 @@ branch list, so an issue says what has actually happened to it:
 `issue-labels` is the type behind the first two. It reads the issue numbers out of the branch name
 (`development-issue-42+57`) and out of the pull request body's `Fixes`/`Closes`/`Resolves`
 keywords, and warns rather than writes when a number names a pull request or nothing at all. The
-branch case needs the entry workflow's `create` trigger, because a branch existing is not something
-a pull request event reports.
+branch case rides the entry workflow's `push` patterns (`development-issue-*`), not a `create`
+trigger: these repositories get no `create` runs at all - a new branch and a new tag both produced
+zero - while the first push to a work branch is the same moment and does run.
 
 The third belongs to `release.yml` rather than to a type: a promotion into `main` is answered by the
 dispatcher with no types at all, and the release is the one step that knows which tag carried the

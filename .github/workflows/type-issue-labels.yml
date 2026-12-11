@@ -7,8 +7,13 @@ name: Issue labels
 # The last step is not here. A promotion into main is a pull request whose base is main, and the
 # dispatcher answers that with no types at all, so `release.yml` closes the issues its tag ships.
 #
-# Dispatch runs on every consumer event, so each job gates on the one that produced it: a branch
-# being created, a pull request opening for it, that pull request merging into development.
+# Dispatch runs on every consumer event, so each job gates on the one that produced it: a push to a
+# work branch, a pull request opening for it, that pull request merging into development.
+#
+# The branch case is a `push` and not a `create`: this repository family gets no runs at all for
+# `create` - pushing a brand new branch, and a tag, both produced zero runs - while the entry
+# workflow's push patterns match a work branch. The job runs on every push to one, which is harmless:
+# the label it takes off is already gone after the first.
 on:
   workflow_call:
 
@@ -21,8 +26,8 @@ jobs:
   branch:
     name: Branch carries an issue
     if: >-
-      github.event_name == 'create' &&
-      github.event.ref_type == 'branch'
+      github.event_name == 'push' &&
+      startsWith(github.ref_name, 'development-issue-')
     runs-on: ubuntu-latest
     steps:
       - name: Take unaddressed off the issues the branch names
@@ -32,7 +37,7 @@ jobs:
         with:
           repo: ${{ github.repository }}
           mode: branch
-          branch: ${{ github.event.ref }}
+          branch: ${{ github.ref_name }}
 
   opened:
     name: Pull request names an issue
