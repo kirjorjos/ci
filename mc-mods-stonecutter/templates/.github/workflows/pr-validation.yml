@@ -132,6 +132,19 @@ jobs:
               fi
             done
             if [[ "$labelled" != true ]]; then
+              # `docs` is the affected-version field's value for a change that touches no Minecraft
+              # version: nothing a script can call changes, so it neither needs a label nor decides
+              # the number the release takes.
+              body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
+              scope="$(awk '
+                /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+                grab && /^### / { exit }
+                grab { print }
+              ' <<<"$body" | tr ',' '\n' | tr -d ' \t' | sed '/^$/d' | sort -u | paste -sd, -)"
+              if [[ "$scope" == 'docs' ]]; then
+                echo "::notice::#$issue is scoped to docs; it ships no Minecraft version and needs no release label"
+                continue
+              fi
               missing+=("#$issue")
             fi
           done < <(tr '+' '\n' <<<"$issues")

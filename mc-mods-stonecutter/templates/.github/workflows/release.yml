@@ -278,7 +278,7 @@ jobs:
               result = gh(
                   "issue", "list", "--repo", REPO, "--label", "fixed-in-dev",
                   "--state", "open", "--limit", "200",
-                  "--json", "number,title,labels",
+                  "--json", "number,title,body,labels",
               )
               return json.loads(result.stdout or "[]")
 
@@ -288,6 +288,31 @@ jobs:
                   label["name"] if isinstance(label, dict) else label
                   for label in issue.get("labels") or []
               }
+
+
+          def scope_of(issue):
+              # The issue form renders one `### <field>` section per question, so the answer is
+              # everything between this heading and the next one, comma- or newline-separated.
+              found, grab = set(), False
+              for line in (issue.get("body") or "").splitlines():
+                  if line.strip() == "### Affected Minecraft versions":
+                      grab = True
+                      continue
+                  if grab and line.startswith("### "):
+                      break
+                  if grab:
+                      for token in line.split(","):
+                          token = token.strip()
+                          if token:
+                              found.add(token)
+              return found
+
+
+          def docs_only(issue):
+              # `docs` is the field's value for a change that touches no Minecraft version, so
+              # nothing a script can call changes: such an issue needs no release label and does
+              # not decide the number. It still closes with the release it rides in.
+              return scope_of(issue) == {"docs"}
 
 
           def bump_for(issues):
@@ -394,24 +419,29 @@ jobs:
 
               # The bump is not an input any more: it is what the issues this release ships say.
               issues = shipping_issues()
-              if not issues:
+              shipping = [issue for issue in issues if not docs_only(issue)]
+              for issue in issues:
+                  if issue not in shipping:
+                      print(f"::notice::#{issue['number']} is a docs issue; it ships with this release and decides nothing")
+              if not shipping:
                   errors.append(
-                      "no open issue is marked fixed-in-dev, and the release number is derived from "
-                      "the issues a release ships: mark the ones this one carries"
+                      "no open issue is marked fixed-in-dev that ships a change (an issue scoped to "
+                      "`docs` ships nothing a script can call), and the release number is derived "
+                      "from the issues a release ships: mark the ones this one carries"
                   )
-              missing = [issue["number"] for issue in issues if not labels_of(issue) & set(RELEASE_LABELS)]
+              missing = [issue["number"] for issue in shipping if not labels_of(issue) & set(RELEASE_LABELS)]
               if missing:
                   errors.append(
                       "these fixed-in-dev issues carry none of " + ", ".join(RELEASE_LABELS)
                       + ": " + ", ".join(f"#{number}" for number in missing)
                       + " - a release cannot be numbered from an issue with no release label"
                   )
-              bump = bump_for(issues)
-              if issues and not missing:
+              bump = bump_for(shipping)
+              if shipping and not missing:
                   print(
                       f"::notice::{bump}: " + ", ".join(
                           f"#{issue['number']} ({', '.join(sorted(labels_of(issue) & set(RELEASE_LABELS)))}) "
-                          for issue in issues
+                          for issue in shipping
                       )
                   )
               version = bumped(published, bump) if published else None
@@ -443,7 +473,7 @@ jobs:
                   "bump": bump,
                   "issues": [
                       {"number": issue["number"], "labels": sorted(labels_of(issue))}
-                      for issue in issues
+                      for issue in shipping
                   ],
                   "current": published,
                   "tag": tag,
@@ -487,7 +517,7 @@ jobs:
                       f"- #{issue['number']} "
                       f"({', '.join(sorted(labels_of(issue) & set(RELEASE_LABELS)))}): "
                       f"{issue.get('title', '')}"
-                      for issue in issues
+                      for issue in shipping
                   )
                   or "none"
               )
