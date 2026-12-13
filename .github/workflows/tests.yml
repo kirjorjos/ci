@@ -82,6 +82,12 @@ jobs:
       - name: Stage every baseline root a sync writes
         run: bash mc-mods-stonecutter/tests/screenshot-sync-roots.sh
 
+      # The chore's way back when the pull request run's manifest has expired: re-run the matrix that
+      # made it, in the chore's own run, and apply from there - so missing artifacts are no longer a
+      # merged line left carrying the pictures its merge replaced.
+      - name: Re-derive the captures when the run's manifest is gone
+        run: bash mc-mods-stonecutter/tests/screenshot-rederive.sh
+
       - name: Wait for the promotion's checks before the release merges
         run: bash mc-mods-stonecutter/tests/release-promotion.sh
 
