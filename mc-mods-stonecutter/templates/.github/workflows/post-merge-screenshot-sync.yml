@@ -5,6 +5,11 @@
 # fallback for a run that could not write its own head - a fork's, or one whose artifact expired:
 # `pr-validation.yml` applies the same manifest to the pull request's branch before the merge, so
 # the merge normally lands on a line that already carries the pictures.
+#
+# An artifact that has expired is not the end of it. The manifest names the pictures to write and
+# the run keeps it for a week; when it is gone the chore makes the captures again, by running the
+# same node matrix the pull request ran, in this run, and applies that. Leaving the merged line with
+# the pictures its merge replaced was the only other answer, and it is the worse one.
 name: Post-merge screenshot baselines
 
 on:
@@ -86,53 +91,36 @@ jobs:
           sha: ${{ github.sha }}
           target: ${{ github.ref_name }}
 
-  sync:
-    name: Sync the mismatched baselines
+  # What the merge did, and whether the run that reported it left anything to read. A job of its own
+  # because the answer decides whether the re-render below runs at all, and a job's `if` cannot wait
+  # on a step's output. The guard that stops the chore reacting to its own push is `slot`'s, and
+  # every job below is gated on what it answered.
+  plan:
+    name: Plan the sync
     needs: slot
     if: needs.slot.outputs.skip != 'true'
     runs-on: ubuntu-22.04
+    outputs:
+      found: ${{ steps.pr.outputs.found }}
+      number: ${{ steps.pr.outputs.number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      issue: ${{ steps.pr.outputs.issue }}
+      mc: ${{ steps.pr.outputs.mc }}
+      # `artifact`: the pull request's run still has the manifest that names the pictures.
+      # `rederive`: it does not, so the captures have to be made again before anything is written.
+      mode: ${{ steps.manifest.outputs.mode }}
+      run_id: ${{ steps.manifest.outputs.run_id }}
+      versions: ${{ steps.scope.outputs.versions }}
     steps:
-      - name: Stop when this push is the chore's own
-        id: guard
-        env:
-          SUBJECT: ${{ github.event.head_commit.message }}
-          ACTOR: ${{ github.actor }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT" != "workflow_dispatch" ]]; then
-            subject="${SUBJECT%%$'\n'*}"
-            if [[ "$subject" == "chore: sync screenshot baselines"* ]]; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "The head commit is this chore - stopping instead of looping."
-              exit 0
-            fi
-            if [[ "$ACTOR" == *"[bot]" ]]; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "Pushed by $ACTOR, which is this chore's own identity - stopping."
-              exit 0
-            fi
-          fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-
       - name: Mint an app token
         id: app
-        if: steps.guard.outputs.skip == 'false'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ secrets.GH_APP_ID }}
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
 
-      - name: Checkout
-        if: steps.guard.outputs.skip == 'false'
-        uses: actions/checkout@v7
-        with:
-          token: ${{ steps.app.outputs.token }}
-          fetch-depth: 0
-
       - name: Resolve the merged pull request
-        id: plan
-        if: steps.guard.outputs.skip == 'false'
+        id: pr
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
@@ -157,27 +145,145 @@ jobs:
           # <mc>/development -> <mc>
           echo "mc=${BRANCH%%/development}" >> "$GITHUB_OUTPUT"
 
-      - name: Download the run's mismatch manifest
-        id: artifacts
-        if: steps.plan.outputs.found == 'true'
-        continue-on-error: true
+      # An expired artifact is still listed, flagged - which is what tells "the manifest is gone"
+      # apart from "the run reported no mismatch". They are not the same answer here: the first has
+      # to be made again, and the second is already what the merge should carry.
+      - name: Look for the run's mismatch manifest
+        id: manifest
+        if: steps.pr.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ steps.plan.outputs.head_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
           set -euo pipefail
           run_id="$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=50" \
             --jq '[.workflow_runs[] | select(.name == "PR validation")] | sort_by(.created_at) | reverse | .[0].id // empty')"
           if [[ -z "$run_id" ]]; then
-            echo "::warning::no PR validation run for $HEAD_SHA - falling back to a re-render"
-            exit 1
+            echo "mode=rederive" >> "$GITHUB_OUTPUT"
+            echo "No PR validation run for $HEAD_SHA - the captures have to be made again."
+            exit 0
           fi
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          live="$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name == "changed-baselines" and (.expired | not))] | length')"
+          if [[ "$live" == "0" ]]; then
+            echo "mode=rederive" >> "$GITHUB_OUTPUT"
+            echo "Run $run_id has no readable changed-baselines artifact - the captures have to be made again."
+            exit 0
+          fi
+          echo "mode=artifact" >> "$GITHUB_OUTPUT"
+
+      # Which nodes the re-render runs: the scope the pull request's own matrix had, read from the
+      # issues its branch named. An answer that cannot be read is every node in the tree, which is a
+      # superset of the nodes that can be stale - slower, and never wrong.
+      - name: Read the versions the merged work touched
+        id: scope
+        if: steps.pr.outputs.found == 'true' && steps.manifest.outputs.mode == 'rederive'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUES: ${{ steps.pr.outputs.issue }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ISSUES" ]]; then
+            echo "::notice::the merged branch names no issue, so the re-render runs every node in the tree"
+            echo "versions=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          union=""
+          wants_all=false
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
+            # An issue form renders one `### <field>` section per question, so the answer is
+            # everything between this heading and the next - one value per line, or a comma list.
+            field="$(awk '
+              /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+              grab && /^### / { exit }
+              grab { print }
+            ' <<<"$body")"
+            # Spaces and tabs only: `[:space:]` includes the newlines the first `tr` just made.
+            found="$(tr ',' '\n' <<<"$field" | tr -d ' \t' | sed '/^$/d' | paste -sd, -)"
+            if [[ -z "$found" ]]; then
+              echo "::notice::issue #$issue names no affected version, so the re-render runs every node in the tree"
+              wants_all=true
+            elif [[ "$found" == 'all' ]]; then
+              wants_all=true
+            else
+              union="${union:+$union,}$found"
+            fi
+          done < <(tr '+' '\n' <<<"$ISSUES")
+          if [[ "$wants_all" == 'true' ]]; then
+            versions=""
+          else
+            versions="$(tr ',' '\n' <<<"$union" | sed '/^$/d' | awk '!seen[$0]++' | paste -sd, -)"
+          fi
+          echo "Re-deriving: ${versions:-every node in the tree}"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+  # The manifest names the pictures to write and the run that made it kept it for a week. Once it is
+  # gone the pictures are not recoverable from anywhere, so this makes them again the way the pull
+  # request did: the same matrix type, on the same head, compared against this line. It runs inside
+  # this run on purpose - a called workflow's artifacts belong to its caller, so `sync` fetches them
+  # from `github.run_id` instead of finding, waiting for and trusting a second run - and it reuses
+  # that matrix's determinism rerun, so a capture that wobbles between two renders fails here rather
+  # than being written as a baseline.
+  #
+  # The chore holds the line's slot while this runs, which is the exclusivity the design is built
+  # on; the scope is the versions the merged work touched rather than the whole tree, so it is a
+  # pull request's matrix inside that grant rather than a full-tree run.
+  render:
+    name: Re-derive the captures
+    needs: [slot, plan]
+    if: >-
+      needs.plan.outputs.found == 'true' &&
+      needs.plan.outputs.mode == 'rederive'
+    uses: kirjorjos/ci/.github/workflows/type-node-matrix.yml@mc-mods-stonecutter/v1
+    with:
+      # The code that merged: the manifest names baseline paths, and those paths are the same in the
+      # merge commit, so what has to be reproduced is what the pull request's run saw.
+      checkout_ref: ${{ needs.plan.outputs.head_sha }}
+      compare_baselines: ${{ github.ref_name }}
+      minecraft_versions: ${{ needs.plan.outputs.versions }}
+
+  sync:
+    name: Sync the mismatched baselines
+    needs: [slot, plan, render]
+    # `always()`: a re-render that ended badly still has to say why nothing was written, and a sync
+    # whose manifest came from the pull request's run does not wait on a job that never ran.
+    if: always() && needs.plan.outputs.found == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - name: Download the mismatch manifest
+        id: artifacts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          # The pull request's run when it still has the manifest, otherwise this run's re-render: a
+          # called workflow's artifacts are uploaded into the caller's run.
+          RUN_ID: ${{ needs.plan.outputs.mode == 'artifact' && needs.plan.outputs.run_id || github.run_id }}
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/mismatch"
-          if ! gh run download "$run_id" --repo "$REPO" -n changed-baselines \
+          if ! gh run download "$RUN_ID" --repo "$REPO" -n changed-baselines \
             -D "$RUNNER_TEMP/mismatch"; then
-            echo "::warning::the changed-baselines artifact is gone - falling back to a re-render"
+            echo "::warning::run $RUN_ID has no changed-baselines artifact to read"
             exit 1
           fi
           if [[ ! -s "$RUNNER_TEMP/mismatch/manifest.jsonl" ]]; then
@@ -187,14 +293,17 @@ jobs:
 
       - name: Apply the manifest to the committed tree
         id: apply
+        # A re-rendered manifest is trusted only when the re-render passed: its legs upload their
+        # captures with `always()`, so a failed one still has pictures to offer - ones whose
+        # determinism rerun never ran, which is exactly what writing them would get wrong.
         if: >-
-          steps.plan.outputs.found == 'true' &&
           steps.artifacts.outcome == 'success' &&
-          steps.artifacts.outputs.empty != 'true'
+          steps.artifacts.outputs.empty != 'true' &&
+          (needs.plan.outputs.mode == 'artifact' || needs.render.result == 'success')
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
-          RUN_ID: ${{ steps.artifacts.outputs.run_id }}
+          RUN_ID: ${{ needs.plan.outputs.mode == 'artifact' && needs.plan.outputs.run_id || github.run_id }}
           MANIFEST: ${{ runner.temp }}/mismatch/manifest.jsonl
         run: |
           set -euo pipefail
@@ -265,22 +374,22 @@ jobs:
             echo "The manifest named nothing this tree still needs - nothing to write."
           fi
 
-      - name: Say so when the run's artifact expired
+      - name: Say so when neither the run nor the re-render left a manifest
         if: >-
-          steps.plan.outputs.found == 'true' &&
-          steps.artifacts.outcome != 'success'
+          always() &&
+          needs.plan.outputs.mode == 'rederive' &&
+          (needs.render.result != 'success' || steps.artifacts.outcome != 'success')
         run: |
           set -euo pipefail
-          # No re-render here on purpose. A tree captures one node at a time and keys the picture by
-          # version and loader, so which nodes to rebuild is only knowable from the manifest that
-          # expired - and rebuilding all of them to recover from a missing artifact would spend the
-          # whole matrix on a merge. Reporting that it could not be done, against leaving the merged
-          # pictures silently stale, is the smaller cost, and the artifact is retained for a week.
-          echo "::warning::the changed-baselines artifact of the PR validation run for ${{ steps.plan.outputs.head_sha }} has expired, so the baselines it reported were not written back to ${{ github.ref_name }}. Re-run PR validation for that commit, then push to this line again and this chore applies them."
+          # The re-render is the way back, so this is only reached when it too had nothing to give: a
+          # node whose suite failed, or an artifact that did not land. What must not happen is the
+          # quiet version - a merged line keeping the pictures its merge replaced, with nothing red
+          # and nothing said.
+          echo "::warning::the PR validation run for ${{ needs.plan.outputs.head_sha }} has no readable changed-baselines artifact, and the re-render in this run ended ${{ needs.render.result }} with no manifest to apply (${{ steps.artifacts.outcome }}), so ${{ github.ref_name }} still commits the pictures that merge replaced. Re-run PR validation for that commit, then push to this line again and this chore applies them."
 
       - name: Commit and push the synced baselines
         id: commit
-        if: steps.plan.outputs.found == 'true'
+        if: needs.plan.outputs.found == 'true'
         run: |
           set -euo pipefail
           # `git rm` stages its removal and `git diff` reports only unstaged work, so a run whose
@@ -305,12 +414,12 @@ jobs:
           git add -A -- "${roots[@]}"
           git -c user.name="ci-pipeline-commits[bot]" \
               -c user.email="ci-pipeline-commits[bot]@users.noreply.github.com" \
-              commit -m "chore: sync screenshot baselines (${{ steps.plan.outputs.mc }})"
+              commit -m "chore: sync screenshot baselines (${{ needs.plan.outputs.mc }})"
           git push origin "HEAD:${{ github.ref_name }}"
           echo "committed=true" >> "$GITHUB_OUTPUT"
 
       - name: Comment the source issue
-        if: steps.plan.outputs.found == 'true' && steps.plan.outputs.issue != ''
+        if: needs.plan.outputs.found == 'true' && needs.plan.outputs.issue != ''
         env:
           # The job token, not the app token: commenting needs `issues: write`, which this job
           # declares, while the app token is minted for `contents` only. It answered
@@ -318,9 +427,9 @@ jobs:
           # found no marker and left its issue open.
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          ISSUE: ${{ steps.plan.outputs.issue }}
-          MC: ${{ steps.plan.outputs.mc }}
-          PR: ${{ steps.plan.outputs.number }}
+          ISSUE: ${{ needs.plan.outputs.issue }}
+          MC: ${{ needs.plan.outputs.mc }}
+          PR: ${{ needs.plan.outputs.number }}
         run: |
           set -euo pipefail
           body="closed in \`$MC\` by PR #$PR"
