@@ -76,6 +76,12 @@ jobs:
       - name: Decide a suite sweep's nodes and tasks
         run: bash mc-mods-stonecutter/tests/node-suites-plan.sh
 
+      # The baseline roots a sync stages, and the trigger that lets the post-merge chore run at all:
+      # a version root listed as its own parent matched nothing, so a merge reported the pictures it
+      # had replaced and committed none of them.
+      - name: Stage every baseline root a sync writes
+        run: bash mc-mods-stonecutter/tests/screenshot-sync-roots.sh
+
       - name: Wait for the promotion's checks before the release merges
         run: bash mc-mods-stonecutter/tests/release-promotion.sh
 

@@ -316,10 +316,14 @@ jobs:
           # has to come from the base branch, because a pull request's own pictures prove nothing
           # about the branch it targets. Only the `baselines` directories are taken: the rest of
           # `versions/tests/<mc>` is the pull request's own work.
+          # The trailing slash is what lists the version directories: `git ls-tree -d --
+          # versions/tests` names that directory itself, so stripping the prefix built
+          # `versions/tests/versions/tests/baselines` and left every version comparing against its
+          # own pictures instead of the base branch's.
           roots=(tests/baselines)
           while IFS= read -r dir; do
             roots+=("versions/tests/$dir/baselines")
-          done < <(git ls-tree -d --name-only "$base" -- versions/tests 2>/dev/null | sed 's|versions/tests/||')
+          done < <(git ls-tree -d --name-only "$base" -- versions/tests/ 2>/dev/null | sed 's|versions/tests/||')
           for root in "${roots[@]}"; do
             rm -rf "$root"
             if git cat-file -e "$base:$root" 2>/dev/null; then
