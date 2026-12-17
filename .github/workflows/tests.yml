@@ -91,6 +91,11 @@ jobs:
       - name: Wait for the promotion's checks before the release merges
         run: bash mc-mods-stonecutter/tests/release-promotion.sh
 
+      # Publishing is not the end of the scratchpad: the pending release notes belong in the
+      # GitHub Release, not in the tree the next release is prepared from.
+      - name: Clear the pending release notes after the release publishes
+        run: bash mc-mods-stonecutter/tests/release-changelog.sh
+
       # The number a release takes is not chosen at dispatch any more: it is derived from the four
       # labels the shipping issues carry, and a gate says so on the pull request that ships them.
       - name: Derive the bump from the issues, and require their labels
