@@ -7,7 +7,9 @@
 # `gradle.properties`, opens the `development` -> `main` promotion,
 # waits for the promotion's full-tree suite and merges it. Then one job per node in the tree builds
 # and stages that node's two jars, and the last job - the one behind the `release` environment's
-# approval - checks the staged set against `versions.json`, tags `v<version>` and publishes it.
+# approval - checks the staged set against `versions.json`, tags `v<version>` and publishes it, and
+# clears the pending `CHANGELOG.md` notes on `development` so the next release starts from the
+# header.
 #
 # Packaging is a matrix rather than one build on purpose: a whole-tree build configures all 93
 # Unimined projects before its first task (96 minutes, and it ran out of heap at 2 GiB), while the
@@ -1100,7 +1102,8 @@ jobs:
   # commit list afterwards.
   #
   # Idempotent by state rather than by a marker alone: an issue already closed is left closed, and a
-  # re-run only repairs the labels and skips the comment it already posted.
+  # re-run only repairs the labels and skips the comment it already posted. The same job clears the
+  # pending `CHANGELOG.md` notes on `development`, after the publish approval has gone through.
   close-issues:
     name: Close the issues this release fixes
     needs: [prepare, publish]
@@ -1143,3 +1146,87 @@ jobs:
             gh issue close "$n" --repo "$REPO" --reason completed > /dev/null
             echo "#$n closed: shipped in $tag"
           done
+
+      # development is PR-only, so clearing the scratchpad needs a token that can bypass its rule:
+      # the CI App is the bypass actor. The reset lands on development, so main keeps the released
+      # notes until the next promotion replaces them.
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+
+      - name: Clear the pending release notes
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          set -euo pipefail
+          PLAN="$PLAN" python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import subprocess
+          from urllib.parse import quote
+
+          REPO = os.environ["REPO"]
+          DEV = os.environ.get("DEV", "development")
+          plan = json.loads(os.environ["PLAN"])
+          version = plan["version"]
+
+
+          def gh(*args):
+              return subprocess.run(
+                  ["gh", *args], text=True, capture_output=True, check=True
+              ).stdout
+
+
+          def header_only(text):
+              out = []
+              in_comment = False
+              for line in text.splitlines():
+                  stripped = line.strip()
+                  if in_comment:
+                      out.append(line)
+                      if "-->" in stripped:
+                          in_comment = False
+                      continue
+                  if stripped.startswith("<!--"):
+                      out.append(line)
+                      in_comment = "-->" not in stripped
+                      continue
+                  if not stripped or stripped.startswith("# "):
+                      out.append(line)
+                      continue
+                  break
+              return "\n".join(out).rstrip() + "\n"
+
+
+          current = json.loads(
+              gh("api", f"repos/{REPO}/contents/CHANGELOG.md?ref={quote(DEV, safe='')}")
+          )
+          text = base64.b64decode(current["content"]).decode("utf-8")
+          cleared = header_only(text)
+          if text.rstrip() == cleared.rstrip():
+              print(f"{DEV}: changelog already clear")
+          else:
+              with open("/tmp/changelog-reset.json", "w", encoding="utf-8") as handle:
+                  json.dump(
+                      {
+                          "message": f"Clear the release notes after v{version}",
+                          "content": base64.b64encode(cleared.encode("utf-8")).decode(),
+                          "sha": current["sha"],
+                          "branch": DEV,
+                      },
+                      handle,
+                  )
+              gh(
+                  "api", "-X", "PUT", f"repos/{REPO}/contents/CHANGELOG.md",
+                  "--input", "/tmp/changelog-reset.json",
+              )
+              print(f"{DEV}: release notes cleared after v{version}")
+          PY
