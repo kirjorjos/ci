@@ -824,40 +824,38 @@ jobs:
       # names its own through Stonecutter. Passing the node's version made `:fabric-mod` try to
       # resolve `yarn:1.8.9+build.8` and fail every matrix leg but the 1.21.4 line's.
       #
-      # Three attempts, because twenty of these run at once: the two failures of the first matrix
-      # were both `Plugin [id: 'org.gradle.toolchains.foojay-resolver-convention'] was not found`
-      # on a run where ninety other legs resolved it, and every one of those needs a rerun by hand.
-      # Only a failure that reads like a missing dependency or a closed connection is retried; a
-      # compile error or a bad script fails the leg on its first attempt.
+      # A run that cannot fetch a plugin or a module failed on the network, not on the code: twenty
+      # of these run at once, and six legs of the 7.0.0 release failed all three of their attempts
+      # on `Plugin [id: 'org.gradle.toolchains.foojay-resolver-convention'] was not found` while
+      # ninety other legs resolved it. Retry until the job's own timeout, backing off to two
+      # minutes; every other failure (a compile error or a bad script) still fails on the first
+      # attempt. This is the same wrapper the node matrix and node-suites use.
       - name: Build the node's jars
         env:
           NODE: ${{ matrix.node }}
           MC: ${{ matrix.mc }}
         run: |
-          set -uo pipefail
-          log="$(mktemp)"
-          for attempt in 1 2 3; do
-            # `|| status=$?`, not a bare call: the runner starts this script with `bash -e`, so a
-            # failing Gradle exited the step before the retry could look at why it failed.
-            status=0
-            ./gradlew ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
-              -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
-              -Dorg.gradle.worker.jvmargs="-Xmx2g" > "$log" 2>&1 || status=$?
-            cat "$log"
-            if (( status == 0 )); then
-              exit 0
-            fi
-            if (( attempt == 3 )); then
-              echo "::error::${NODE}: the jar build failed three times"
-              exit "$status"
-            fi
-            if grep -qE "Could not (find|resolve|GET|HEAD|download|open)|Read timed out|Connection (reset|refused)|not found in any of the following sources|Remote host terminated|Protocol family unavailable|502 Bad Gateway|503 Service" "$log"; then
-              echo "::warning::${NODE}: attempt $attempt could not reach a dependency or plugin repository; retrying"
-              sleep $(( attempt * 20 ))
-              continue
-            fi
-            exit "$status"
-          done
+          gradle_with_retries() {
+            # pipefail so the function reads Gradle's status and not `tee`'s.
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          gradle_with_retries ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
       # The release name is the contract: `MineCheck-<loader>-<mc>-<version>`, which is what the
       # node's own `archivesName` and `.github/metadata.json`'s name format already spell. Staging

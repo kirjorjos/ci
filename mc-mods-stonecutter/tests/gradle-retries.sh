@@ -102,5 +102,6 @@ check() {
 
 check "$root/../.github/workflows/type-node-matrix.yml"
 check "$root/templates/.github/workflows/node-suites.yml"
+check "$root/templates/.github/workflows/release.yml"
 
 echo "ok - the Gradle retry wrapper retries an outage and leaves a real failure red"
