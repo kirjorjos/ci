@@ -617,6 +617,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # The wait polls the promotion's checks with the job's own token; only the merge needs the
+      # app token.
+      checks: read
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
@@ -636,32 +639,39 @@ jobs:
           echo "pr=$(jq -r '.pr // ""' <<<"$PLAN")" >> "$GITHUB_OUTPUT"
           echo "tag=$(jq -r .tag <<<"$PLAN")" >> "$GITHUB_OUTPUT"
 
-      - name: Mint an app token
-        id: app
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          permission-contents: write
-          # The merge below runs as the app, so it also needs to write pull requests.
-          permission-pull-requests: write
-
       # The promotion PR runs the whole tree: `pr-validation` starts the node matrix on a `main`
       # target and reports `Merge gate` once every node is green. Merge on that verdict, not on the
       # branch existing - a release must not publish from a promotion whose suite never finished.
+      #
+      # The wait polls with the job's own token, whose lifetime is the job, not the one-hour
+      # installation token: the checks can outlast an hour, and an expired app token made the poll
+      # treat every failure as "no checks reported".
       - name: Wait for the promotion's checks
         if: steps.plan.outputs.pr != ''
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR: ${{ steps.plan.outputs.pr }}
         run: |
           set -euo pipefail
           deadline=$(( SECONDS + 150 * 60 ))
           grace=$(( SECONDS + 10 * 60 ))
+          errfile="$(mktemp)"
+          trap 'rm -f "$errfile"' EXIT
           while :; do
-            checks="$(gh pr checks "$PR" --repo "$REPO" --json name,state 2> /dev/null || true)"
+            status=0
+            checks="$(gh pr checks "$PR" --repo "$REPO" --json name,state 2> "$errfile")" || status=$?
+            if (( status != 0 && status != 8 )); then
+              # Exit 8 means the checks are still pending; a failure to ask (API error, bad token)
+              # must not masquerade as "no checks reported".
+              error="$(cat "$errfile")"
+              if [[ "$error" == *"no checks reported"* ]]; then
+                checks='[]'
+              else
+                echo "::error::could not read the promotion PR's checks: ${error:-gh exited $status}"
+                exit 1
+              fi
+            fi
             [[ -n "$checks" ]] || checks='[]'
             count="$(jq 'length' <<<"$checks")"
             pending="$(jq '[.[] | select(.state == "PENDING" or .state == "QUEUED" or .state == "IN_PROGRESS")] | length' <<<"$checks")"
@@ -685,6 +695,19 @@ jobs:
             sleep 30
           done
           echo "promotion PR #$PR: every check is green"
+
+      # The installation token lives one hour, while the wait above may run for two and a half.
+      # Mint it only once the checks are green, immediately before the privileged merge.
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          # The merge below runs as the app, so it also needs to write pull requests.
+          permission-pull-requests: write
 
       - name: Merge the promotion PR
         if: steps.plan.outputs.pr != ''

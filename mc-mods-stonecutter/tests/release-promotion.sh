@@ -49,6 +49,10 @@ cat > "$work/bin/gh" <<'GH'
 #!/usr/bin/env bash
 case "$1 $2" in
   "pr checks")
+    if [[ -n "${STUB_ERROR:-}" ]]; then
+      printf '%s\n' "$STUB_ERROR" >&2
+      exit "${STUB_STATUS:-1}"
+    fi
     printf '%s\n' "${STUB_CHECKS:-[]}"
     ;;
   "pr merge")
@@ -87,6 +91,45 @@ run() {
 run "every check green" "$waitstep" '[{"name":"Merge gate","state":"SUCCESS"},{"name":"Validate PR rules","state":"SKIPPED"}]' 0 ""
 run "a check failed" "$waitstep" '[{"name":"Merge gate","state":"FAILURE"}]' 1 ""
 run "the merge runs" "$mergestep" '[]' 0 "42"
+
+# A poll that cannot read the checks must fail with the reason at once, not report "no checks"
+# after the grace period. The installation token expiring after an hour looked exactly like that.
+: > "$work/merged-gh failure"
+STUB_ERROR="HTTP 401: Bad credentials" STUB_STATUS=1 STUB_MERGED="$work/merged-gh failure" \
+  REPO=acme/widget PR=42 PATH="$work/bin:$PATH" bash "$waitstep" > "$work/log-gh failure" 2>&1
+status=$?
+if [[ "$status" != 1 ]] || ! grep -q "could not read the promotion PR's checks: HTTP 401: Bad credentials" "$work/log-gh failure"; then
+  echo "FAIL gh failure: a failed poll must name the error instead of waiting for the grace timeout" >&2
+  sed 's/^/  /' "$work/log-gh failure" >&2
+  fail=1
+else
+  echo "ok gh failure"
+fi
+
+# The wait can outlast the one-hour installation token: it polls with the job's own token, and
+# the app token is minted after the wait, right before the merge that needs it.
+wait_line=$(grep -nF -- "- name: Wait for the promotion's checks" "$workflow" | cut -d: -f1)
+merge_line=$(grep -nF -- "- name: Merge the promotion PR" "$workflow" | cut -d: -f1)
+mint_line=$(awk -v wait="$wait_line" 'NR > wait && /- name: Mint an app token/ { print NR; exit }' "$workflow")
+token_line=$(awk -v wait="$wait_line" -v merge="$merge_line" '
+  NR > wait && NR < merge && /GH_TOKEN: \$\{\{ (github\.token|secrets\.GITHUB_TOKEN) \}\}/ { print NR; exit }
+' "$workflow")
+if [[ -z "$mint_line" || "$mint_line" -ge "$merge_line" ]]; then
+  echo "FAIL token lifetime: the app token must be minted after the wait and before the merge" >&2
+  fail=1
+fi
+if [[ -z "$token_line" ]]; then
+  echo "FAIL token lifetime: the wait must poll with the job token, not the app token" >&2
+  fail=1
+fi
+if ! sed -n "${merge_line},$((merge_line + 12))p" "$workflow" |
+  grep -qF 'GH_TOKEN: ${{ steps.app.outputs.token }}'; then
+  echo "FAIL token lifetime: the merge must still authenticate as the app" >&2
+  fail=1
+fi
+if (( ! fail )); then
+  echo "ok token lifetime"
+fi
 
 if (( fail )); then
   exit 1
