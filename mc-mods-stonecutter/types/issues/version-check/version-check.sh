@@ -57,7 +57,7 @@ post_comment() {
   local body="$1" existing
   body=$(printf '%s\n\n%s' "$MARKER" "$body")
   existing=$(gh api "repos/$REPO/issues/$ISSUE_NUMBER/comments?per_page=100" --paginate \
-    --jq --arg m "$MARKER" '.[] | select((.body // "") | contains($m)) | .id' | head -1 || true)
+    | jq -r --arg m "$MARKER" '.[] | select((.body // "") | contains($m)) | .id' | head -1 || true)
   if [[ -n "$existing" ]]; then
     gh api -X PATCH "repos/$REPO/issues/comments/$existing" -f body="$body" > /dev/null
   else
