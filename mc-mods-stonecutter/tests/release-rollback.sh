@@ -117,6 +117,12 @@ if mode == "run":
     sys.stdout.write("[]\n")
     sys.exit(0)
 
+if mode == "release":
+    # The last released tag has its GitHub release.
+    if argv and argv[0] == "view":
+        sys.exit(0)
+    die(f"unsupported release command {argv[:1]}")
+
 if mode == "issue":
     # One bug fix is shipping, which is what makes this a patch bump of 0.0.5.
     if argv and argv[0] == "list":

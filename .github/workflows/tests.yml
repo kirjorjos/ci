@@ -96,6 +96,11 @@ jobs:
       - name: Clear the pending release notes after the release publishes
         run: bash mc-mods-stonecutter/tests/release-changelog.sh
 
+      # A failed release leaves the next dispatch a clean, resumable state instead of an open
+      # promotion PR, an unpromoted bump, or a stale tag/draft release.
+      - name: Clean up a failed release to a resumable state
+        run: bash mc-mods-stonecutter/tests/release-cleanup.sh
+
       # The number a release takes is not chosen at dispatch any more: it is derived from the four
       # labels the shipping issues carry, and a gate says so on the pull request that ships them.
       - name: Derive the bump from the issues, and require their labels
