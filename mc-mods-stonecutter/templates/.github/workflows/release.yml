@@ -6,10 +6,10 @@
 # any is enhancement, patch when every one is a bug fix), then bumps `minecheck.version` in
 # `gradle.properties`, opens the `development` -> `main` promotion,
 # waits for the promotion's full-tree suite and merges it. Then one job per node in the tree builds
-# and stages that node's two jars, and the last job - the one behind the `release` environment's
-# approval - checks the staged set against `versions.json`, tags `v<version>` and publishes it, and
-# clears the pending `CHANGELOG.md` notes on `development` so the next release starts from the
-# header.
+# and stages that node's two jars, and the last job checks the staged set against `versions.json`,
+# tags `v<version>` and publishes it, and clears the pending `CHANGELOG.md` notes on `development` so
+# the next release starts from the header. Publishing is unattended: once the build and verification
+# pass, the release goes out or the run reports a clear failure.
 #
 # Packaging is a matrix rather than one build on purpose: a whole-tree build configures all 93
 # Unimined projects before its first task (96 minutes, and it ran out of heap at 2 GiB), while the
@@ -18,9 +18,11 @@
 # There is no per-Minecraft loop here on purpose: the tree builds all of them from one commit, so a
 # release is one version across every node and `versions.json` is the list of what has to be staged.
 #
-# A dispatch that finds `main` already declaring the version and its tag missing is the release
-# resuming after a run that merged the promotion and then failed: it skips the promotion, which
-# would carry nothing, and goes straight to building, tagging and publishing.
+# A dispatch that finds `main` declaring a version with no release yet - the tag missing, or present
+# without a release after a failed publish - is the release resuming after a run that merged the
+# promotion and then failed: it skips the promotion, which would carry nothing, and goes straight to
+# building, tagging and publishing. A failed run's unpromoted bump, promotion pull request, tag and
+# draft release are removed by the cleanup job so the next dispatch starts clean.
 name: Release
 
 on:
@@ -258,14 +260,23 @@ jobs:
               return "\n".join(lines[index:]).strip() or None
 
 
-          def last_tag():
+          def all_tags():
               result = run(
                   ["git", "for-each-ref", "--sort=-creatordate",
                    "--format=%(refname:short)", "refs/tags/v*"],
                   check=False,
               )
-              tags = [tag for tag in result.stdout.split() if tag]
-              return tags[0] if tags else None
+              return [tag for tag in result.stdout.split() if tag]
+
+
+          def last_released_tag():
+              # A tag pushed by a run that died before its release was published is not a finished
+              # release to bump from; skip it so a resumed dispatch reuses its version instead of
+              # inventing the next one.
+              for tag in all_tags():
+                  if release_exists(tag):
+                      return tag
+              return None
 
 
           def tag_version(tag):
@@ -329,7 +340,7 @@ jobs:
 
 
           def commits_since():
-              tag = last_tag()
+              tag = last_released_tag()
               revision_range = f"{tag}..origin/{DEV}" if tag else f"origin/{DEV}"
               return run(
                   ["git", "log", "--oneline", "--no-merges", revision_range], check=False
@@ -411,12 +422,18 @@ jobs:
               current = project_version(DEV)
               if not current:
                   errors.append(f"{DEV}: could not read minecheck.version from {VERSIONS_FILE}")
-              # The number a release increments is the one the last tag published, not the one the
-              # tree declares. `development` carries the release in flight already incremented (it
-              # said 5.0.0 after v4.0.1 shipped), so bumping the declared number released 6.0.0 from
-              # a tree whose notes were written for 5.0.0.
-              published = tag_version(last_tag())
-              if not published:
+              # The number a release increments is the one the last published tag released, not the
+              # one the tree declares. `development` carries the release in flight already incremented
+              # (it said 5.0.0 after v4.0.1 shipped), so bumping the declared number released 6.0.0
+              # from a tree whose notes were written for 5.0.0.
+              published = tag_version(last_released_tag())
+              main_version = project_version(MAIN)
+              # A promoted but unpublished release resumes as the version `main` already declares:
+              # the tag may be missing, or present without a release after a failed publish. The
+              # issue labels are not bumped again, or a retry would skip the version that was
+              # already promoted.
+              resuming = bool(main_version) and not release_exists(f"v{main_version}")
+              if not published and not resuming:
                   errors.append(f"{DEV}: no v<version> tag to bump from; a release follows the tag before it")
 
               # The bump is not an input any more: it is what the issues this release ships say.
@@ -446,9 +463,16 @@ jobs:
                           for issue in shipping
                       )
                   )
-              version = bumped(published, bump) if published else None
-              notes = changelog_notes(DEV) if published else None
-              if published and not notes:
+              if resuming:
+                  version = main_version
+                  print(
+                      f"::notice::{MAIN} declares {main_version} with no release yet; resuming "
+                      f"v{main_version} instead of bumping"
+                  )
+              else:
+                  version = bumped(published, bump) if published else None
+              notes = changelog_notes(DEV) if version else None
+              if version and not notes:
                   errors.append(f"{DEV}: CHANGELOG.md has no pending release notes")
               if current and version and current != version:
                   print(
@@ -496,7 +520,7 @@ jobs:
               # `development` -> `main` would carry a tree `main` already has, and the release would
               # spend a two-hour node matrix validating no change. Resume at the build instead.
               existing = open_pr()
-              if existing is None and project_version(MAIN) == version:
+              if existing is None and resuming:
                   print(
                       f"::notice::{MAIN} already declares {version}; nothing to promote, "
                       "resuming the release"
@@ -895,9 +919,9 @@ jobs:
     if: inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    # The one place a release publishes from, and the one approval it asks for: the merge above is
-    # automatic once the promotion's gate is green, the tag and the assets are not.
-    environment: release
+    # The one place a release publishes from: the merge above is automatic once the promotion's
+    # gate is green, and publishing follows the same unattended path so a dispatch can run to
+    # completion overnight or report why it failed.
     permissions:
       contents: write
       packages: write
@@ -1092,8 +1116,7 @@ jobs:
                   fi
                   sleep 1
                 done
-                gh release edit "$TAG" --repo "$REPO" --draft=false
-                echo "published $TAG with $uploaded asset(s)"
+                echo "staged $TAG with $uploaded asset(s)"
                 ;;
               *)
                 # Deliberately fatal: a typo in the registry must not silently publish nowhere.
@@ -1116,6 +1139,18 @@ jobs:
             echo "::notice::$REPO registers no publish task; GitHub Packages is skipped"
           fi
 
+          # Mark the release published only after every publish step succeeded. A failure before
+          # this leaves a draft release and its tag, which the cleanup job removes so the next
+          # dispatch starts from a clean, resumable state.
+          for target in "${TARGETS[@]}"; do
+            case "$target" in
+              gh)
+                gh release edit "$TAG" --repo "$REPO" --draft=false
+                echo "published $TAG"
+                ;;
+            esac
+          done
+
   # The release is what closes a fixed issue, and this is it: `development` carried the fix and
   # `main` carries it now, so every open issue marked `fixed-in-dev` ships with this tag. Each gets
   # the tag it landed in, its `fixed-in-dev` becomes `resolved`, and the issue closes - the label is
@@ -1124,7 +1159,7 @@ jobs:
   #
   # Idempotent by state rather than by a marker alone: an issue already closed is left closed, and a
   # re-run only repairs the labels and skips the comment it already posted. The same job clears the
-  # pending `CHANGELOG.md` notes on `development`, after the publish approval has gone through.
+  # pending `CHANGELOG.md` notes on `development` after the release publishes.
   close-issues:
     name: Close the issues this release fixes
     needs: [prepare, publish]
@@ -1250,4 +1285,293 @@ jobs:
                   "--input", "/tmp/changelog-reset.json",
               )
               print(f"{DEV}: release notes cleared after v{version}")
+          PY
+
+  # A failed release must leave the next dispatch a clean start rather than an open promotion pull
+  # request, an unpromoted version bump, or a tag/draft release from a publish that died. Resumable
+  # state is deliberate: when the promotion already merged, main keeps the version and the next
+  # dispatch resumes that version; only unpromoted bumps and unpublished release objects are
+  # removed. If the release did publish and a later step failed, the finalization work is retried
+  # here so the next dispatch does not see the same fixed-in-dev issues as a new release.
+  cleanup:
+    name: Clean up failed release
+    needs: [prepare, merge, nodes, jars, publish, close-issues]
+    if: ${{ always() && inputs.dry_run != true && (failure() || cancelled()) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PLAN: ${{ needs.prepare.outputs.plan }}
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Resolve the partial release
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from urllib.parse import quote
+
+          REPO = os.environ["REPO"]
+          APP = os.environ["APP_TOKEN"]
+          raw_plan = os.environ.get("PLAN", "").strip()
+          plan = {}
+          if raw_plan and raw_plan != "null":
+              try:
+                  plan = json.loads(raw_plan)
+              except ValueError:
+                  plan = {}
+
+
+          def run(cmd, check=True, env=None):
+              return subprocess.run(
+                  cmd, text=True, capture_output=True, check=check, env=env
+              )
+
+
+          def gh(*args, check=True, app=False):
+              environment = dict(os.environ)
+              if app:
+                  environment["GH_TOKEN"] = APP
+              return run(["gh", *args], check=check, env=environment)
+
+
+          def gh_retry(*args, app=False, attempts=5):
+              last = None
+              for attempt in range(1, attempts + 1):
+                  last = gh(*args, check=False, app=app)
+                  if last.returncode == 0:
+                      return last
+                  if attempt < attempts:
+                      print(
+                          f"::warning::gh {' '.join(args[:2])} failed "
+                          f"(attempt {attempt}); retrying"
+                      )
+                      time.sleep(attempt * 5)
+              raise RuntimeError(
+                  f"gh {' '.join(args[:2])} failed: {last.stderr.strip()}"
+              )
+
+
+          def remote_file(ref, path):
+              result = gh(
+                  "api", f"repos/{REPO}/contents/{path}?ref={quote(ref, safe='')}",
+                  "-H", "Accept: application/vnd.github.raw", check=False,
+              )
+              return result.stdout if result.returncode == 0 else None
+
+
+          def project_version(ref):
+              text = remote_file(ref, "gradle.properties")
+              if not text:
+                  return None
+              match = re.search(r"^minecheck\.version[ \t]*=[ \t]*(\S+)[ \t]*$", text, re.M)
+              return match.group(1) if match else None
+
+
+          def write_version(version):
+              current = json.loads(
+                  gh(
+                      "api", f"repos/{REPO}/contents/gradle.properties?ref=development",
+                      app=True,
+                  ).stdout
+              )
+              text = base64.b64decode(current["content"]).decode("utf-8")
+              updated = re.sub(
+                  r"^minecheck\.version[ \t]*=.*$",
+                  f"minecheck.version={version}",
+                  text,
+                  count=1,
+                  flags=re.M,
+              )
+              if updated == text:
+                  return
+              with open("/tmp/cleanup-version.json", "w", encoding="utf-8") as handle:
+                  json.dump(
+                      {
+                          "message": f"Restore version {version} after failed release",
+                          "content": base64.b64encode(updated.encode("utf-8")).decode(),
+                          "sha": current["sha"],
+                          "branch": "development",
+                      },
+                      handle,
+                  )
+              gh_retry(
+                  "api", "-X", "PUT", f"repos/{REPO}/contents/gradle.properties",
+                  "--input", "/tmp/cleanup-version.json", app=True,
+              )
+
+
+          def close_issues(tag):
+              marker = f"<!-- minecheck-released:{tag} -->"
+              gh_retry(
+                  "label", "create", "resolved", "--repo", REPO, "--color", "8250df",
+                  "--description", "Fixed and shipped; the issue closed at its release",
+                  "--force",
+              )
+              listed = gh_retry(
+                  "issue", "list", "--repo", REPO, "--label", "fixed-in-dev",
+                  "--state", "open", "--limit", "200", "--json", "number",
+              )
+              for issue in json.loads(listed.stdout or "[]"):
+                  n = str(issue["number"])
+                  comments = json.loads(
+                      gh_retry(
+                          "api", f"repos/{REPO}/issues/{n}/comments?per_page=100"
+                      ).stdout or "[]"
+                  )
+                  if not any(marker in (c.get("body") or "") for c in comments):
+                      gh_retry(
+                          "api", "-X", "POST", f"repos/{REPO}/issues/{n}/comments",
+                          "-f",
+                          f"body={marker}\n\n**Shipped in {tag}.** The fix is on `main` from this release.",
+                      )
+                  gh_retry(
+                      "issue", "edit", n, "--repo", REPO,
+                      "--remove-label", "fixed-in-dev", "--add-label", "resolved",
+                  )
+                  gh_retry("issue", "close", n, "--repo", REPO, "--reason", "completed")
+                  print(f"::warning::#{n} closed during cleanup: shipped in {tag}")
+
+
+          def clear_changelog(version):
+              current = json.loads(
+                  gh_retry(
+                      "api", "repos/{}/contents/CHANGELOG.md?ref={}".format(
+                          REPO, quote("development", safe="")
+                      ),
+                  ).stdout
+              )
+              text = base64.b64decode(current["content"]).decode("utf-8")
+              out = []
+              in_comment = False
+              for line in text.splitlines():
+                  stripped = line.strip()
+                  if in_comment:
+                      out.append(line)
+                      if "-->" in stripped:
+                          in_comment = False
+                      continue
+                  if stripped.startswith("<!--"):
+                      out.append(line)
+                      in_comment = "-->" not in stripped
+                      continue
+                  if not stripped or stripped.startswith("# "):
+                      out.append(line)
+                      continue
+                  break
+              cleared = "\n".join(out).rstrip() + "\n"
+              if text.rstrip() == cleared.rstrip():
+                  print("development: changelog already clear")
+                  return
+              with open("/tmp/cleanup-changelog.json", "w", encoding="utf-8") as handle:
+                  json.dump(
+                      {
+                          "message": f"Clear the release notes after v{version}",
+                          "content": base64.b64encode(cleared.encode("utf-8")).decode(),
+                          "sha": current["sha"],
+                          "branch": "development",
+                      },
+                      handle,
+                  )
+              gh_retry(
+                  "api", "-X", "PUT", f"repos/{REPO}/contents/CHANGELOG.md",
+                  "--input", "/tmp/cleanup-changelog.json", app=True,
+              )
+              print(f"development: release notes cleared after v{version}")
+
+
+          main_version = project_version("main")
+          dev_version = project_version("development")
+          plan_version = plan.get("version") if plan else None
+          target_version = plan_version or main_version
+          target_tag = (
+              plan.get("tag")
+              if plan and plan.get("tag")
+              else (f"v{target_version}" if target_version else None)
+          )
+
+          # 1. An open promotion pull request did not merge: close it and put the version bump back.
+          open_prs = json.loads(
+              gh(
+                  "pr", "list", "--repo", REPO, "--base", "main", "--head", "development",
+                  "--state", "open", "--json", "number",
+              ).stdout or "[]"
+          )
+          for pr in open_prs:
+              gh_retry("pr", "close", str(pr["number"]), "--repo", REPO)
+              print(f"::warning::closed promotion PR #{pr['number']} from the failed run")
+
+          promoted = bool(plan_version) and main_version == plan_version
+          if not promoted and main_version and dev_version and dev_version != main_version:
+              restore = plan.get("current") if plan and plan.get("current") else main_version
+              if restore and restore != dev_version:
+                  write_version(restore)
+                  print(
+                      f"::warning::development: version {dev_version} put back to {restore}; "
+                      "the failed run did not promote it"
+                  )
+
+          # 2. A release that never published leaves a tag and maybe a draft release. Remove them so
+          #    the resumed version can be built and tagged again cleanly.
+          published = False
+          if target_tag:
+              release = gh(
+                  "release", "view", target_tag, "--repo", REPO,
+                  "--json", "isDraft,tagName", check=False,
+              )
+              if release.returncode == 0:
+                  draft = bool(json.loads(release.stdout).get("isDraft"))
+                  if draft:
+                      gh_retry("release", "delete", target_tag, "--repo", REPO, "--yes")
+                      print(f"::warning::deleted draft release {target_tag} from the failed run")
+                  else:
+                      published = True
+              elif "not found" not in (release.stderr + release.stdout).lower():
+                  raise RuntimeError(
+                      f"could not inspect release {target_tag}: {release.stderr.strip()}"
+                  )
+
+              if not published:
+                  tag = gh(
+                      "api", f"repos/{REPO}/git/ref/tags/{target_tag}", check=False
+                  )
+                  if tag.returncode == 0:
+                      gh_retry(
+                          "api", "-X", "DELETE", f"repos/{REPO}/git/refs/tags/{target_tag}"
+                      )
+                      print(f"::warning::deleted tag {target_tag} from the failed run")
+                  elif "not found" not in (tag.stderr + tag.stdout).lower():
+                      raise RuntimeError(
+                          f"could not inspect tag {target_tag}: {tag.stderr.strip()}"
+                      )
+
+          # 3. If this run published the release and a later step died, finish that closing work now
+          #    so the next dispatch does not see the same fixed-in-dev issues as a new release.
+          if published and plan_version:
+              if target_tag:
+                  close_issues(target_tag)
+              clear_changelog(target_version)
+          print("cleanup complete")
           PY

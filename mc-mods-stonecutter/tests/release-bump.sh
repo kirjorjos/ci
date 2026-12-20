@@ -57,6 +57,7 @@ python3 -m py_compile "$prepare" || {
 cat > "$state/gradle.properties" <<'EOF'
 minecheck.version=6.0.0
 EOF
+printf 'minecheck.version=4.0.1\n' > "$state/main-gradle.properties"
 printf '# Changelog\n\nAdd a thing\n' > "$state/CHANGELOG.md"
 : > "$state/calls.jsonl"
 
@@ -119,10 +120,19 @@ if mode == "run":
     sys.exit(0)
 
 if mode == "release":
-    # Whether the tag already has a release, which is what tells a re-dispatch that the release
-    # is done rather than half-published.
+    # Whether the tag exists and has a release, which is what tells a re-dispatch that the release
+    # is done rather than half-published. The tag fixture follows FAKE_TAG_EXISTS; a tag without a
+    # release answers "not found" the way `gh release view` does.
     if argv and argv[0] == "view":
-        sys.exit(0 if os.environ.get("FAKE_RELEASE_EXISTS") == "1" else 1)
+        tag = argv[1] if len(argv) > 1 else ""
+        tags = ["v5.0.0", "v4.0.1"] if os.environ.get("FAKE_TAG_EXISTS") == "1" else ["v4.0.1"]
+        if tag not in tags:
+            sys.stderr.write("release not found\n")
+            sys.exit(1)
+        if tag == "v5.0.0" and os.environ.get("FAKE_RELEASE_EXISTS") == "0":
+            sys.stderr.write("release not found\n")
+            sys.exit(1)
+        sys.exit(0)
     die(f"unsupported release command {argv[:1]}")
 
 if mode == "issue":
@@ -188,9 +198,11 @@ while i < len(argv):
 if path is None:
     die("no API path")
 
-contents = re.fullmatch(r"repos/[^/]+/[^/]+/contents/([^?]+)(?:\?ref=.*)?", path)
+contents = re.fullmatch(r"repos/[^/]+/[^/]+/contents/([^?]+)(?:\?ref=([^&]*))?", path)
 if contents:
     target = state / pathlib.Path(contents.group(1)).name
+    if target.name == "gradle.properties" and contents.group(2) == "main":
+        target = state / "main-gradle.properties"
     if method == "PUT":
         text = base64.b64decode(body["content"]).decode("utf-8")
         target.write_text(text, encoding="utf-8")
@@ -227,7 +239,7 @@ cat > "$work/bin/git" <<'STUB'
 case "$*" in
   *--exit-code*--tags*) [ "${FAKE_TAG_EXISTS:-0}" = 1 ] && exit 0 || exit 1 ;;
   *--exit-code*--heads*) exit 0 ;;
-  *for-each-ref*) echo "v4.0.1"; exit 0 ;;
+  *for-each-ref*) if [ "${FAKE_TAG_EXISTS:-0}" = 1 ]; then printf 'v5.0.0\nv4.0.1\n'; else echo "v4.0.1"; fi; exit 0 ;;
   log\ --oneline*) echo "abc1234 Add the thing"; exit 0 ;;
   *ls-remote*) printf 'base-sha\trefs/heads/development\n'; exit 0 ;;
 esac
@@ -370,6 +382,7 @@ PY
 # request would carry a tree `main` already has and start a two-hour matrix over no change. The
 # release resumes at the build instead, so no promotion and no version write may happen.
 printf 'minecheck.version=5.0.0\n' > "$state/gradle.properties"
+printf 'minecheck.version=5.0.0\n' > "$state/main-gradle.properties"
 : > "$state/calls.jsonl"
 rm -f /tmp/plan.json
 out=$(cd "$work" && env \
@@ -475,6 +488,8 @@ PY
 # The issues already say it: `Enhancement/major` or `Bug/major` is major, a new capability that only
 # adds to the API is minor, and bugs alone are a patch. An issue carrying none of the four is a
 # release that cannot be numbered, so the dispatch refuses and names it.
+printf 'minecheck.version=4.0.1\n' > "$state/main-gradle.properties"
+
 label_issue() {
   printf '[{"number": 12, "title": "x", "labels": [{"name": "%s"}]}]' "$1"
 }
