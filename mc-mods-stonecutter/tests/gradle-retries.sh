@@ -43,12 +43,26 @@ runs=$(wc -l < "$ATTEMPTS")
 case "${1:-}" in
   outage)
     if (( runs < 3 )); then
+      echo "FAILURE: Build failed with an exception." >&2
+      echo >&2
+      echo "* What went wrong:" >&2
       echo "Plugin [id: 'org.gradle.toolchains.foojay-resolver-convention', version: '1.0.0'] was not found in any of the following sources:" >&2
+      echo >&2
+      echo "* Try:" >&2
       exit 1
     fi
     ;;
   real)
-    echo "> Task :test-1.20.1-fabric FAILED" >&2
+    # The game closes its integrated-server socket on every run, so a test failure's console
+    # output carries a network signature that is not Gradle failing to fetch anything.
+    echo "java.net.SocketException: Connection reset" >&2
+    echo "FAILURE: Build failed with an exception." >&2
+    echo >&2
+    echo "* What went wrong:" >&2
+    echo "Execution failed for task ':test-1.20.1-fabric'." >&2
+    echo "> There were failing tests. See the report at: file:///tmp/report/index.html" >&2
+    echo >&2
+    echo "* Try:" >&2
     exit 1
     ;;
 esac
