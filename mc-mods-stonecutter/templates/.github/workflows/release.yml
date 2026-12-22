@@ -867,7 +867,15 @@ jobs:
               if ./gradlew "$@" 2>&1 | tee "$log"; then
                 return 0
               fi
-              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+              # Only Gradle's own failure reason counts: the console includes everything the
+              # tests printed, and a Minecraft client logs `Connection reset` whenever it closes
+              # its socket. A network signature inside a test's output is not a fetch failure.
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
                 return 1
               fi
               echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"

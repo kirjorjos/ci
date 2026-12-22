@@ -17,7 +17,13 @@ on:
   # needs that event - the checks belong to a pull request that still has commits to judge, and the
   # post-merge push is what validates the branch afterwards. `pull_request_target` keeps `closed`
   # because the rules type acts on a pull request closing.
+  # A promotion pull request targets `main` (or `<mc>/main` on a version line). Its validation is
+  # `pull_request_target` only: the `pull_request` runs opened by `github-actions[bot]` carry no
+  # checks of their own and GitHub parks them in `action_required` behind the fork approval gate.
   pull_request:
+    branches-ignore:
+      - main
+      - "*/main"
     types: [opened, reopened, synchronize, ready_for_review]
   pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review, closed]

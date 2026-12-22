@@ -17,7 +17,13 @@
 name: Node suites
 
 on:
+  # Promotion pull requests target `main`/`<mc>/main`; their validation runs through
+  # `pull_request_target`, so a `pull_request` run opened by `github-actions[bot]` would only sit
+  # behind the fork approval gate as `action_required` with nothing to do.
   pull_request:
+    branches-ignore:
+      - main
+      - "*/main"
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   workflow_dispatch:
     inputs:
@@ -207,8 +213,10 @@ jobs:
         run: |
           # A Gradle run that cannot fetch a plugin or a module failed on the network, not on the
           # code, so it is retried until the job's own timeout is what stops it: an outage on the
-          # plugin portal or a Maven mirror must never be what turns this suite red. Anything else
-          # fails on the first attempt, because that is the suite's own verdict.
+          # plugin portal or a Maven mirror must never be what turns this suite red. Only Gradle's
+          # own `* What went wrong:` block is read, because a test's console output includes the
+          # game closing its own socket (`Connection reset`) on every run. Anything else fails on
+          # the first attempt, because that is the suite's own verdict.
           gradle_with_retries() {
             # pipefail so the function reads Gradle's status and not `tee`'s.
             set -o pipefail
@@ -217,7 +225,15 @@ jobs:
               if ./gradlew "$@" 2>&1 | tee "$log"; then
                 return 0
               fi
-              if ! grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length' "$log"; then
+              # Only Gradle's own failure reason counts: the console includes everything the
+              # tests printed, and a Minecraft client logs `Connection reset` whenever it closes
+              # its socket. A network signature inside a test's output is not a fetch failure.
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
                 return 1
               fi
               echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
