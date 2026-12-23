@@ -889,10 +889,10 @@ jobs:
             -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
             -Dorg.gradle.worker.jvmargs="-Xmx2g"
 
-      # The release name is the contract: `MineCheck-<loader>-<mc>-<version>`, which is what the
-      # node's own `archivesName` and `.github/metadata.json`'s name format already spell. Staging
-      # the two names here is what lets the publishing job compare its expected list against
-      # reality instead of trusting whatever the build happened to leave in `build/libs`.
+      # The release name is the contract: `.github/metadata.json`'s prefix and name format
+      # spell it for every node and variant, matching what the node's own `archivesName` writes.
+      # Staging those names here is what lets the publishing job compare its expected list
+      # against reality instead of trusting whatever the build happened to leave in `build/libs`.
       - name: Stage the release names
         env:
           NODE: ${{ matrix.node }}
@@ -900,16 +900,32 @@ jobs:
         run: |
           set -euo pipefail
           version="$(sed -n 's/^minecheck\.version[[:space:]]*=[[:space:]]*\(.*\)$/\1/p' gradle.properties | head -1)"
-          base="MineCheck-${NODE##*-}-${MC}-${version}"
+          mapfile -t names < <(python3 - "$NODE" "$MC" "$version" <<'PY'
+          import json
+          import sys
+
+          node, mc, version = sys.argv[1:4]
+          release = json.load(open(".github/metadata.json")).get("release", {})
+          prefix = release.get("prefix", "")
+          fmt = release.get("nameFormat", "{loader}-{mc}-{version}{deobf}.jar")
+          variants = release.get("variants") or [""]
+          loader = node.rpartition("-")[2]
+          for variant in variants:
+              print(
+                  prefix
+                  + fmt.format(loader=loader, mc=mc, version=version, deobf=variant)
+              )
+          PY
+          )
           mkdir -p dist
-          for suffix in .jar -deobf.jar; do
-            found="$(find . -name "${base}${suffix}" -not -path './.gradle/*' -not -path './dist/*' -print -quit)"
+          for name in "${names[@]}"; do
+            found="$(find . -name "$name" -not -path './.gradle/*' -not -path './dist/*' -print -quit)"
             if [[ -z "$found" ]]; then
-              echo "::error::${NODE} produced no ${base}${suffix}; the release cannot ship a node whose jar this build never wrote"
+              echo "::error::${NODE} produced no ${name}; the release cannot ship a node whose jar this build never wrote"
               find "versions/$NODE/build/libs" -maxdepth 1 -name '*.jar' -printf '  saw %f\n' 2> /dev/null || true
               exit 1
             fi
-            cp "$found" "dist/${base}${suffix}"
+            cp "$found" "dist/${name}"
           done
           ls -l dist
 

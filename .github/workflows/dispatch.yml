@@ -124,4 +124,4 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-    uses: kirjorjos/ci/.github/workflows/type-rules.yml@mc-mods-version-branches/v4
+    uses: kirjorjos/ci/.github/workflows/type-rules.yml@mc-mods-stonecutter/v2
