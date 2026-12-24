@@ -750,7 +750,9 @@ jobs:
 
   nodes:
     name: List the nodes to package
-    needs: prepare
+    # After the merge: the matrix is read from main's versions.json, which a first Stonecutter
+    # release only has there once the promotion has landed.
+    needs: [prepare, merge]
     if: inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
