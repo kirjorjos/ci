@@ -1120,7 +1120,7 @@ jobs:
                   echo "::notice::$TAG already has a release; attaching this run's assets to it"
                 else
                   gh release create "$TAG" --repo "$REPO" --verify-tag --draft \
-                    --title "MineCheck $VERSION" --notes-file /tmp/release-notes.md
+                    --title "${REPO#*/} $VERSION" --notes-file /tmp/release-notes.md
                 fi
                 uploaded=0
                 for asset in "${ASSETS[@]}"; do
