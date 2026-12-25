@@ -820,7 +820,7 @@ jobs:
       # so every old node provisions one from foojay at configuration time - the one network call a
       # release cannot survive. Installed here and named to Gradle, the query finds it locally.
       - name: Set up the legacy build JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "8"
@@ -831,7 +831,7 @@ jobs:
           echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Set up JDK ${{ steps.jdk.outputs.jdk }}
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ steps.jdk.outputs.jdk }}

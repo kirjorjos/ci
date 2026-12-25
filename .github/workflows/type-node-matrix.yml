@@ -174,7 +174,7 @@ jobs:
           allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
 
       - name: Set up the legacy build JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "8"
@@ -183,7 +183,7 @@ jobs:
         run: echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Set up JDK ${{ needs.plan.outputs.jdk }}
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ needs.plan.outputs.jdk }}
@@ -271,7 +271,7 @@ jobs:
       # find is a foojay download at configuration time, and one of those has already taken a green
       # pull request red.
       - name: Set up the legacy JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "8"
@@ -280,7 +280,7 @@ jobs:
         run: echo "JDK8_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -289,7 +289,7 @@ jobs:
         run: echo "JDK17_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
 
       - name: Set up JDK ${{ needs.plan.outputs.jdk }}
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ needs.plan.outputs.jdk }}
