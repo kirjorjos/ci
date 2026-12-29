@@ -1,0 +1,41 @@
+name: Test slot
+
+on:
+  workflow_call:
+    inputs:
+      force:
+        description: Clear a stuck holder on every line before reconciling.
+        required: false
+        type: string
+        default: "false"
+    secrets:
+      GH_APP_ID:
+        required: true
+      GH_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: write
+  checks: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  reconcile:
+    name: Reconcile the slot
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Reconcile
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          mode: event
+          force: ${{ inputs.force }}

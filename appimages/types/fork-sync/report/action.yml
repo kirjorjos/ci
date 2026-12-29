@@ -1,0 +1,23 @@
+name: Report fork-sync failures
+description: >-
+  Opens or updates the one upstream-sync issue in this repository with this run's failures, and
+  closes it once a run finishes cleanly.
+inputs:
+  failures:
+    description: JSON array of {branch, reason}
+    required: false
+    default: "[]"
+  issues:
+    description: Set to 0 to report only in the run summary
+    required: false
+    default: "1"
+runs:
+  using: composite
+  steps:
+    - name: Report
+      shell: bash
+      env:
+        FAILURES: ${{ inputs.failures }}
+        APPIMAGE_FORK_SYNC_ISSUES: ${{ inputs.issues }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "${{ github.action_path }}/report.sh"

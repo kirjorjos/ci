@@ -1,0 +1,228 @@
+name: Node suites
+
+on:
+  pull_request:
+    branches-ignore:
+      - main
+      - "*/main"
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  workflow_dispatch:
+    inputs:
+      nodes:
+        description: "Comma-separated nodes (e.g. `1.4.7-forge,1.8.9-legacyfabric`), or `all`"
+        required: true
+        type: string
+      suites:
+        description: "`all`, `checkpoint`, or one suite suffix (e.g. `lifecycle`)"
+        required: true
+        type: string
+        default: "checkpoint"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  plan:
+    name: Plan
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'node-suites')
+    runs-on: ubuntu-latest
+    outputs:
+      nodes: ${{ steps.read.outputs.nodes }}
+      suites: ${{ steps.read.outputs.suites }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the node list
+        id: read
+        env:
+          NODES: ${{ inputs.nodes || vars.NODE_SUITES || 'all' }}
+          SUITES: ${{ inputs.suites || 'checkpoint' }}
+        run: |
+          set -euo pipefail
+          known=$(jq -r '.versions[] | select((gsub("[^:]"; "") | length) == 2) | split(":")[0]' versions.json \
+            | tr '\n' ' ' | sed 's/ *$//')
+          if [[ "$NODES" == "all" ]]; then
+            chosen="$known"
+          else
+            chosen=$(tr ',' ' ' <<<"$NODES")
+          fi
+          padded=" $known "
+          for node in $chosen; do
+            case "$padded" in
+              *" $node "*) ;;
+              *)
+                echo "::error::$node is not a node in versions.json"
+                exit 1
+                ;;
+            esac
+          done
+
+          has_script() {
+            [[ -f "tests/scripts/$1" || -f "versions/tests/$mc/scripts/$1" ]]
+          }
+          eligible=""
+          for node in $chosen; do
+            mc="${node%-*}"
+            case "$SUITES" in
+              all) eligible+="$node " ;;
+              checkpoint)
+                if has_script checkpoint-client.lua; then
+                  eligible+="$node "
+                fi
+                ;;
+              *)
+                echo "::error::unknown suite selection '$SUITES'"
+                exit 1
+                ;;
+            esac
+          done
+
+          if [[ -z "${eligible// /}" ]]; then
+            echo "::error::no node has the '$SUITES' suite"
+            exit 1
+          fi
+          echo "nodes=$(printf '%s\n' $eligible | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "suites=$SUITES" >> "$GITHUB_OUTPUT"
+
+  suites:
+    name: ${{ matrix.node }}
+    needs: plan
+    if: >-
+      always() &&
+      needs.plan.result == 'success'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.nodes) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up the legacy JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK home
+        run: echo "JDK8_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Keep the JDK 17 home
+        run: echo "JDK17_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Register the JDKs with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s,%s,%s\n' \
+            "$JDK8_HOME" "$JDK17_HOME" "$JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Install the display and the software GL stack
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa \
+            mesa-utils x11-xserver-utils
+
+      - name: Run the repository's setup steps
+        uses: kirjorjos/ci/mc-mods-stonecutter/setup@mc-mods-stonecutter/v1
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-node-${{ matrix.node }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'versions.json', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ matrix.node }}-
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Run the suites
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SUITES: ${{ needs.plan.outputs.suites }}
+          NODE: ${{ matrix.node }}
+        run: |
+          gradle_with_retries() {
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          mc="${NODE%-*}"
+          has_script() {
+            [[ -f "tests/scripts/$1" || -f "versions/tests/$mc/scripts/$1" ]]
+          }
+
+          tasks=()
+          case "$SUITES" in
+            all) tasks+=("test-$NODE") ;;
+            checkpoint)
+              has_script checkpoint-client.lua &&
+                tasks+=("test-$NODE-checkpoint")
+              has_script checkpoint-server-client.lua &&
+                tasks+=("test-$NODE-checkpoint-server")
+              has_script checkpoint-fail-client.lua &&
+                tasks+=("test-$NODE-checkpoint-fail")
+              ;;
+          esac
+          if [[ ${#tasks[@]} -eq 0 ]]; then
+            echo "::error::$NODE has no '$SUITES' suite"
+            exit 1
+          fi
+          printf 'Running %s\n' "${tasks[*]}"
+          gradle_with_retries "${tasks[@]}" --continue --no-daemon --console=plain \
+            -Pminecheck.baselines=ci \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Upload the run's logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-${{ matrix.node }}-logs
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            versions/${{ matrix.node }}/run/client/logs/**
+            versions/${{ matrix.node }}/run/server/logs/**
+            versions/${{ matrix.node }}/run/client/config/minecheck/run-result.json
+            build/reports/**

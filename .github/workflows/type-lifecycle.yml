@@ -1,0 +1,84 @@
+name: Lifecycle
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  loaders:
+    name: Read the loaders
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the matrix
+        id: read
+        run: |
+          set -euo pipefail
+          if [[ ! -f .github/metadata.json ]]; then
+            echo "::error::no .github/metadata.json; nothing names the loaders"
+            exit 1
+          fi
+          matrix=$(jq -c '
+            [.loaders[]
+              | {loader: .,
+                 task: ("test" + (.[0:1] | ascii_upcase) + .[1:] + "All")}]
+          ' .github/metadata.json)
+          if [[ "$matrix" == "[]" ]]; then
+            echo "::error::this repository lists no loaders, so no suite would run"
+            exit 1
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  suites:
+    name: ${{ matrix.loader }}
+    needs: loaders
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.loaders.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: Run the repository's setup steps
+        uses: kirjorjos/ci/mc-mods-stonecutter/setup@mc-mods-stonecutter/v1
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ matrix.loader }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-${{ matrix.loader }}-
+
+      - name: Run the suite
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/lifecycle/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          loader: ${{ matrix.loader }}
+          task: ${{ matrix.task }}
+          report-dir: src/${{ matrix.loader }}/mod/run
+          artifact-name: lifecycle-${{ matrix.loader }}

@@ -1,0 +1,14 @@
+{
+  "upstream": "PrismLauncher/PrismLauncher",
+  "source_branch": "develop",
+  "release_branch_glob": "release-*.x",
+  "prerelease_pattern": "-(pre|rc|beta|alpha)[0-9]*$",
+  "asset": "PrismLauncher-Linux-x86_64.AppImage",
+  "build": {
+    "qt_version": "6.11.2",
+    "cmake_preset": "ci",
+    "artifact_name": "Linux",
+    "artifact_glob": "PrismLauncher-Linux-*-x86_64.AppImage",
+    "launch_args": ["--version"]
+  }
+}

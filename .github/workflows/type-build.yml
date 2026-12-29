@@ -1,0 +1,47 @@
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    name: Build
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Read the JDKs
+        id: jdk
+        run: |-
+          set -euo pipefail
+          if [[ ! -f .github/metadata.json ]]; then
+            echo "::error::no .github/metadata.json; it names the JDK this repository builds with"
+            exit 1
+          fi
+          {
+            jq -r '.build.toolchains[]?' .github/metadata.json
+            jq -r '.build.jdk // 17' .github/metadata.json
+          } > "$RUNNER_TEMP/jdks.txt"
+          {
+            echo "versions<<JDKS"
+            cat "$RUNNER_TEMP/jdks.txt"
+            echo "JDKS"
+          } >> "$GITHUB_OUTPUT"
+          echo "launcher=$(tail -1 "$RUNNER_TEMP/jdks.txt")" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK ${{ steps.jdk.outputs.launcher }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ steps.jdk.outputs.versions }}
+
+      - name: Build
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/build/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}

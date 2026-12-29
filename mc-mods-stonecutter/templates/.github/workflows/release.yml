@@ -1,0 +1,1270 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preflight and print the plan; push, tag and publish nothing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  DEV: development
+  MAIN: main
+
+jobs:
+  prepare:
+    name: Bump and promote
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Preflight, bump and promote
+        id: plan
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          set -euo pipefail
+          REPO="${REPO:?}"
+          PROPERTY="$(printf '%s' "${REPO##*/}" | tr '[:upper:]' '[:lower:]').version"
+          DRY=false
+          [[ "${DRY_RUN:-false}" == "true" ]] && DRY=true
+          DEV=development
+          MAIN=main
+          VERSIONS_FILE=gradle.properties
+          RELEASE_LABELS=(Enhancement/major Bug/major Enhancement/minor Bug/minor)
+          BUMPS=()
+
+          gh_app() {
+            GH_TOKEN="$APP_TOKEN" gh "$@"
+          }
+
+          branch_exists() {
+            git ls-remote --exit-code --heads origin "refs/heads/$1" >/dev/null 2>&1
+          }
+
+          tag_exists() {
+            git ls-remote --exit-code --tags origin "refs/tags/$1" >/dev/null 2>&1
+          }
+
+          release_exists() {
+            gh release view "$1" --repo "$REPO" --json tagName >/dev/null 2>&1
+          }
+
+          remote_file() {
+            gh api "repos/$REPO/contents/$2?ref=$1" \
+              -H "Accept: application/vnd.github.raw" 2>/dev/null || true
+          }
+
+          active_chore() {
+            local listing
+            listing=$(gh run list --repo "$REPO" --workflow post-merge-screenshot-sync.yml \
+              --branch "$DEV" --limit 20 --json databaseId,status,conclusion,url 2>/dev/null) || return 0
+            jq -c '[.[] | select(.status != "completed")]' <<<"$listing" 2>/dev/null || echo '[]'
+          }
+
+          wait_for_chore() {
+            local timeout_minutes=60 deadline announced running
+            deadline=$(( $(date +%s) + timeout_minutes * 60 ))
+            announced=" "
+            while :; do
+              running=$(active_chore)
+              if [[ "$running" == "[]" || -z "$running" ]]; then
+                return 0
+              fi
+              while IFS= read -r run; do
+                [[ -z "$run" ]] && continue
+                local id status url
+                id=$(jq -r .databaseId <<<"$run")
+                if [[ "$announced" != *" $id "* ]]; then
+                  announced+="$id "
+                  status=$(jq -r .status <<<"$run")
+                  url=$(jq -r .url <<<"$run")
+                  echo "::notice::waiting for the post-merge chore on $DEV (run $id, $status): $url"
+                fi
+              done < <(jq -c '.[]' <<<"$running")
+              if (( $(date +%s) >= deadline )); then
+                echo "::error::the post-merge chore on $DEV was still running after $timeout_minutes minutes"
+                return 1
+              fi
+              sleep 15
+            done
+          }
+
+          project_version() {
+            local text match
+            text=$(remote_file "$1" "$VERSIONS_FILE")
+            [[ -z "$text" ]] && return 0
+            match=$(grep -m1 -E "^${PROPERTY//./\\.}[[:space:]]*=[[:space:]]*[^[:space:]]+" <<<"$text" || true)
+            [[ -z "$match" ]] && return 0
+            sed -E 's/^[^=]*=[[:space:]]*([^[:space:]]+).*$/\1/' <<<"$match"
+          }
+
+          bumped() {
+            local version="$1" part="$2" major minor patch
+            local -a pieces=()
+            IFS=. read -ra pieces <<<"$version"
+            major=${pieces[0]:-0}; minor=${pieces[1]:-0}; patch=${pieces[2]:-0}
+            case "$part" in
+              major) echo "$((major + 1)).0.0" ;;
+              minor) echo "${major}.$((minor + 1)).0" ;;
+              *) echo "${major}.${minor}.$((patch + 1))" ;;
+            esac
+          }
+
+          changelog_notes() {
+            local text
+            text=$(remote_file "$1" CHANGELOG.md)
+            [[ -z "$text" ]] && return 0
+            awk '
+              BEGIN { incomment = 0; started = 0; n = 0 }
+              {
+                line = $0
+                s = line
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                if (started) { buf[++n] = line; next }
+                if (incomment) { if (s ~ /-->/) incomment = 0; next }
+                if (s == "") next
+                if (s ~ /^<!--/) { if (s !~ /-->/) incomment = 1; next }
+                if (s ~ /^# /) next
+                started = 1; buf[++n] = line
+              }
+              END { for (i = 1; i <= n; i++) print buf[i] }
+            ' <<<"$text" | sed -e '/./,$!d' | tac | sed -e '/./,$!d' | tac
+          }
+
+          all_tags() {
+            git for-each-ref --sort=-creatordate --format='%(refname:short)' 'refs/tags/v*' 2>/dev/null \
+              | tr -s '[:space:]' '\n' | sed '/^$/d' || true
+          }
+
+          last_released_tag() {
+            local tag
+            while IFS= read -r tag; do
+              [[ -z "$tag" ]] && continue
+              if release_exists "$tag"; then
+                echo "$tag"
+                return 0
+              fi
+            done < <(all_tags)
+          }
+
+          tag_version() {
+            if [[ "$1" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "${BASH_REMATCH[1]}"
+            fi
+          }
+
+          shipping_issues() {
+            gh issue list --repo "$REPO" --label fixed-in-dev --state open --limit 200 \
+              --json number,title,body,labels 2>/dev/null || echo '[]'
+          }
+
+          labels_of() {
+            jq -r '.labels[]? | if type == "object" then .name else . end' <<<"$1" | sort -u
+          }
+
+          scope_of() {
+            jq -r '.body // ""' <<<"$1" | awk '
+              /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+              grab && /^### / { exit }
+              grab { print }
+            ' | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | sed '/^$/d' | sort -u
+          }
+
+          docs_only() {
+            [[ "$(scope_of "$1")" == "docs" ]]
+          }
+
+          commits_since() {
+            local tag range
+            tag=$(last_released_tag)
+            if [[ -n "$tag" ]]; then range="$tag..origin/$DEV"; else range="origin/$DEV"; fi
+            git log --oneline --no-merges "$range" 2>/dev/null | sed -e 's/[[:space:]]*$//' || true
+          }
+
+          open_pr() {
+            local found
+            found=$(gh pr list --repo "$REPO" --base "$MAIN" --head "$DEV" --state open \
+              --json number,url 2>/dev/null || echo '[]')
+            jq -r '.[0].number // empty' <<<"$found"
+          }
+
+          ensure_label() {
+            gh label create "$1" --repo "$REPO" --color 5319E7 \
+              --description "Release promotion PR" >/dev/null 2>&1 || true
+          }
+
+          promotion_checks() {
+            local result
+            result=$(gh pr checks "$1" --repo "$REPO" --json name,state 2>/dev/null) || result=""
+            [[ -z "$result" ]] && { echo '[]'; return 0; }
+            jq -c '.' <<<"$result" 2>/dev/null || echo '[]'
+          }
+
+          write_version() {
+            local version="$1" current text previous updated payload content sha
+            current=$(gh_app api "repos/$REPO/contents/$VERSIONS_FILE?ref=$DEV")
+            text=$(jq -r .content <<<"$current" | base64 -d)
+            sha=$(jq -r .sha <<<"$current")
+            previous=$(grep -m1 -E "^${PROPERTY//./\\.}[[:space:]]*=[[:space:]]*[^[:space:]]+" <<<"$text" | sed -E 's/^[^=]*=[[:space:]]*([^[:space:]]+).*$/\1/' || true)
+            updated=$(printf '%s' "$text" | sed -E "0,/^${PROPERTY//./\\.}[[:space:]]*=.*$/{s/^${PROPERTY//./\\.}[[:space:]]*=.*$/${PROPERTY}=${version}/}"; printf x)
+            updated=${updated%x}
+            if [[ "$updated" == "$text" ]]; then
+              return 0
+            fi
+            content=$(printf '%s' "$updated" | base64 | tr -d '\n')
+            payload=$(jq -n --arg message "Bump to $version" --arg content "$content" \
+              --arg sha "$sha" --arg branch "$DEV" \
+              '{message: $message, content: $content, sha: $sha, branch: $branch}')
+            printf '%s' "$payload" > /tmp/version.json
+            gh_app api -X PUT "repos/$REPO/contents/$VERSIONS_FILE" \
+              --input /tmp/version.json >/dev/null
+            if [[ -n "$previous" ]]; then
+              BUMPS+=("$previous")
+            fi
+          }
+
+          write_plan() {
+            local version="$1" bump="$2" issues_json="$3" published="$4" tag="$5" \
+              notes="$6" commits="$7" pr="$8"
+            jq -n --arg version "$version" --arg bump "$bump" --argjson issues "$issues_json" \
+              --arg current "$published" --arg tag "$tag" --arg notes "$notes" \
+              --arg commits "$commits" --arg pr "$pr" \
+              '{
+                version: $version,
+                bump: $bump,
+                issues: $issues,
+                current: (if $current == "" then null else $current end),
+                tag: (if $tag == "" then null else $tag end),
+                notes: (if $notes == "" then null else $notes end),
+                commits: $commits,
+                pr: (if $pr == "" then null else ($pr | tonumber) end)
+              }' > /tmp/plan.json
+          }
+
+          write_summary() {
+            local published="$1" version="$2" promotion="$3"
+            if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              {
+                printf '| Current | Next | Promotion |\n|---|---|---|\n'
+                printf '| %s | %s | %s |\n' "$published" "$version" "$promotion"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          on_error() {
+            trap - ERR
+            local pending=("${BUMPS[@]}") previous
+            BUMPS=()
+            echo "::error::prepare failed: $1"
+            for previous in "${pending[@]}"; do
+              if write_version "$previous"; then
+                echo "::warning::$DEV: version $previous put back; the failed prepare would otherwise have left it incremented with nothing released"
+              else
+                echo "::error::$DEV: the version stays incremented; restoring $previous failed"
+              fi
+            done
+            exit 1
+          }
+
+          main() {
+            local errors=() current published main_version resuming issues shipping
+            branch_exists "$DEV" || errors+=("$DEV does not exist")
+            branch_exists "$MAIN" || errors+=("$MAIN does not exist - the promotion needs it as its target")
+            wait_for_chore || errors+=("$DEV: the post-merge chore did not finish in 60 minutes")
+
+            current=$(project_version "$DEV")
+            [[ -n "$current" ]] || errors+=("$DEV: could not read $PROPERTY from $VERSIONS_FILE")
+            published=$(tag_version "$(last_released_tag)")
+            main_version=$(project_version "$MAIN")
+            resuming=false
+            if [[ -n "$main_version" ]] && ! release_exists "v$main_version"; then
+              resuming=true
+            fi
+            if [[ -z "$published" && "$resuming" != true ]]; then
+              errors+=("$DEV: no v<version> tag to bump from; a release follows the tag before it")
+            fi
+
+            issues=$(shipping_issues)
+            local shipping_lines=() issue number labels_json intersect
+            while IFS= read -r issue; do
+              [[ -z "$issue" ]] && continue
+              number=$(jq -r .number <<<"$issue")
+              if docs_only "$issue"; then
+                echo "::notice::#$number is a docs issue; it ships with this release and decides nothing"
+                continue
+              fi
+              shipping_lines+=("$issue")
+            done < <(jq -c '.[]' <<<"$issues")
+
+            if (( ${#shipping_lines[@]} == 0 )); then
+              errors+=("no open issue is marked fixed-in-dev that ships a change (an issue scoped to \`docs\` ships nothing a script can call), and the release number is derived from the issues a release ships: mark the ones this one carries")
+            fi
+
+            local missing=() shipping_all=()
+            for issue in "${shipping_lines[@]}"; do
+              number=$(jq -r .number <<<"$issue")
+              local has=false
+              for l in "${RELEASE_LABELS[@]}"; do
+                if jq -e --arg l "$l" '(.labels // []) | map(if type == "object" then .name else . end) | index($l) != null' <<<"$issue" >/dev/null; then
+                  has=true
+                fi
+              done
+              if [[ "$has" != true ]]; then
+                missing+=("#$number")
+              else
+                shipping_all+=("$issue")
+              fi
+            done
+            if (( ${#missing[@]} > 0 )); then
+              local joined_missing joined_labels
+              joined_missing=$(IFS=,; printf '%s' "${missing[*]}" | sed 's/,/, /g')
+              joined_labels=$(IFS=,; printf '%s' "${RELEASE_LABELS[*]}" | sed 's/,/, /g')
+              errors+=("these fixed-in-dev issues carry none of $joined_labels: $joined_missing - a release cannot be numbered from an issue with no release label")
+            fi
+
+            local bump=patch l
+            if (( ${#shipping_lines[@]} > 0 )); then
+              for issue in "${shipping_lines[@]}"; do
+                for l in Enhancement/major Bug/major; do
+                  if jq -e --arg l "$l" '(.labels // []) | map(if type == "object" then .name else . end) | index($l) != null' <<<"$issue" >/dev/null; then
+                    bump=major
+                  fi
+                done
+              done
+              if [[ "$bump" != major ]]; then
+                for issue in "${shipping_lines[@]}"; do
+                  if jq -e '.labels // [] | map(if type == "object" then .name else . end) | index("Enhancement/minor") != null' <<<"$issue" >/dev/null; then
+                    bump=minor
+                  fi
+                done
+              fi
+              local description=""
+              for issue in "${shipping_lines[@]}"; do
+                number=$(jq -r .number <<<"$issue")
+                intersect=""
+                for l in Bug/major Bug/minor Enhancement/major Enhancement/minor; do
+                  if jq -e --arg l "$l" '(.labels // []) | map(if type == "object" then .name else . end) | index($l) != null' <<<"$issue" >/dev/null; then
+                    intersect+="$l, "
+                  fi
+                done
+                intersect=${intersect%, }
+                description+="#$number ($intersect) "
+              done
+              if (( ${#missing[@]} == 0 )); then
+                echo "::notice::$bump: ${description% }"
+              fi
+            fi
+
+            local version="" tag="" notes="" commits
+            if [[ "$resuming" == true ]]; then
+              version="$main_version"
+              echo "::notice::$MAIN declares $main_version with no release yet; resuming v$main_version instead of bumping"
+            elif [[ -n "$published" ]]; then
+              version=$(bumped "$published" "$bump")
+            fi
+            if [[ -n "$version" ]]; then notes=$(changelog_notes "$DEV"); fi
+            if [[ -n "$version" && -z "$notes" ]]; then
+              errors+=("$DEV: CHANGELOG.md has no pending release notes")
+            fi
+            if [[ -n "$current" && -n "$version" && "$current" != "$version" ]]; then
+              echo "::notice::$DEV declares $current; this release is $version, and the bump commit sets the tree to the released version"
+            fi
+            if [[ -n "$version" ]]; then tag="v$version"; fi
+            local tagged=false
+            if [[ -n "$tag" ]] && tag_exists "$tag"; then tagged=true; fi
+            if [[ "$tagged" == true ]] && release_exists "$tag"; then
+              errors+=("$tag: the tag and its release already exist")
+            elif [[ "$tagged" == true ]]; then
+              echo "::notice::$tag is tagged with no release yet; this dispatch only has to publish it"
+            fi
+
+            if (( ${#errors[@]} > 0 )); then
+              for e in "${errors[@]}"; do echo "::error::$e"; done
+              return 1
+            fi
+
+            local shipping_json="[]"
+            if (( ${#shipping_lines[@]} > 0 )); then
+              shipping_json=$(printf '%s\n' "${shipping_lines[@]}" | jq -cs '[.[] | {number: .number, labels: ((.labels // []) | map(if type == "object" then .name else . end) | sort)}]')
+            fi
+            commits=$(commits_since)
+
+            if [[ "$DRY" == true ]]; then
+              echo "would release v$version (from $published) and open $DEV -> $MAIN"
+              write_plan "$version" "$bump" "$shipping_json" "$published" "$tag" "$notes" "$commits" ""
+              return 0
+            fi
+
+            local existing
+            existing=$(open_pr)
+            if [[ -z "$existing" && "$resuming" == true ]]; then
+              echo "::notice::$MAIN already declares $version; nothing to promote, resuming the release"
+              write_plan "$version" "$bump" "$shipping_json" "$published" "$tag" "$notes" "$commits" ""
+              write_summary "$published" "$version" "already on $MAIN"
+              return 0
+            fi
+
+            ensure_label release
+            write_version "$version"
+
+            local shipped=""
+            local shipping_plan_lines=""
+            for issue in "${shipping_lines[@]}"; do
+              number=$(jq -r .number <<<"$issue")
+              local title
+              title=$(jq -r '.title // ""' <<<"$issue")
+              intersect=""
+              for l in Bug/major Bug/minor Enhancement/major Enhancement/minor; do
+                if jq -e --arg l "$l" '(.labels // []) | map(if type == "object" then .name else . end) | index($l) != null' <<<"$issue" >/dev/null; then
+                  intersect+="$l, "
+                fi
+              done
+              intersect=${intersect%, }
+              shipped+="- #$number ($intersect): $title"$'\n'
+              shipping_plan_lines+="$number ($intersect) "
+            done
+            [[ -n "$shipped" ]] || shipped="none"$'\n'
+            local body
+            body=$(printf '## Release v%s (%s)\n\n%s\n\n### Issues\n\n%s\n### Commits\n\n```\n%s\n```\n' \
+              "$version" "$bump" "$notes" "${shipped%$'\n'}" "$commits")
+            printf '%s' "$body" > /tmp/pr-body.md
+
+            local number="$existing"
+            if [[ -n "$number" ]]; then
+              gh pr edit "$number" --repo "$REPO" --title "Release v$version" --body-file /tmp/pr-body.md
+            else
+              local created
+              created=$(gh pr create --repo "$REPO" --base "$MAIN" --head "$DEV" \
+                --title "Release v$version" --body-file /tmp/pr-body.md \
+                --label release --draft)
+              created=${created%/}
+              number=${created##*/}
+            fi
+
+            local draft checks check_count
+            draft=$(gh pr view "$number" --repo "$REPO" --json isDraft | jq -r .isDraft)
+            checks=$(promotion_checks "$number")
+            check_count=$(jq 'length' <<<"$checks" 2>/dev/null || echo 0)
+            if [[ "$draft" == true || "$check_count" == 0 ]]; then
+              if [[ "$draft" != true ]]; then
+                gh_app pr ready "$number" --repo "$REPO" --undo
+              fi
+              gh_app pr ready "$number" --repo "$REPO"
+            else
+              echo "::notice::promotion PR #$number already reports $check_count check(s); its suite is running and is left alone"
+            fi
+            BUMPS=()
+            echo "promotion PR #$number for v$version"
+            write_plan "$version" "$bump" "$shipping_json" "$published" "$tag" "$notes" "$commits" "$number"
+            write_summary "$published" "$version" "#$number"
+            return 0
+          }
+
+          set -E
+          set -E
+          trap 'on_error "$BASH_COMMAND"' ERR
+          main
+          trap - ERR
+          echo "plan=$(jq -c . /tmp/plan.json)" >> "$GITHUB_OUTPUT"
+
+  merge:
+    name: Validate and merge the promotion
+    needs: prepare
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Read the plan
+        id: plan
+        env:
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          set -euo pipefail
+          echo "version=$(jq -r .version <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+          echo "pr=$(jq -r '.pr // ""' <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+          echo "tag=$(jq -r .tag <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the promotion's checks
+        if: steps.plan.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.plan.outputs.pr }}
+        run: |
+          set -euo pipefail
+          deadline=$(( SECONDS + 150 * 60 ))
+          grace=$(( SECONDS + 10 * 60 ))
+          errfile="$(mktemp)"
+          trap 'rm -f "$errfile"' EXIT
+          while :; do
+            status=0
+            checks="$(gh pr checks "$PR" --repo "$REPO" --json name,state 2> "$errfile")" || status=$?
+            if (( status != 0 && status != 8 )); then
+              error="$(cat "$errfile")"
+              if [[ "$error" == *"no checks reported"* ]]; then
+                checks='[]'
+              else
+                echo "::error::could not read the promotion PR's checks: ${error:-gh exited $status}"
+                exit 1
+              fi
+            fi
+            [[ -n "$checks" ]] || checks='[]'
+            count="$(jq 'length' <<<"$checks")"
+            pending="$(jq '[.[] | select(.state == "PENDING" or .state == "QUEUED" or .state == "IN_PROGRESS")] | length' <<<"$checks")"
+            failed="$(jq -r '[.[] | select(.state == "FAILURE" or .state == "CANCELLED" or .state == "TIMED_OUT" or .state == "ACTION_REQUIRED" or .state == "STARTUP_FAILURE") | .name] | join(", ")' <<<"$checks")"
+            if [[ -n "$failed" ]]; then
+              echo "::error::promotion PR #$PR has failing checks: $failed"
+              exit 1
+            fi
+            if (( count == 0 )); then
+              if (( SECONDS > grace )); then
+                echo "::error::promotion PR #$PR reported no checks after ten minutes; a release cannot merge a promotion nothing validated"
+                exit 1
+              fi
+            elif (( pending == 0 )); then
+              break
+            fi
+            if (( SECONDS > deadline )); then
+              echo "::error::promotion PR #$PR still had $pending check(s) running after two and a half hours"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "promotion PR #$PR: every check is green"
+
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Merge the promotion PR
+        if: steps.plan.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ steps.plan.outputs.pr }}
+        run: |
+          set -euo pipefail
+          gh pr merge "$PR" --repo "$REPO" --merge --delete-branch=false
+          echo "merged promotion PR #$PR"
+
+  nodes:
+    name: List the nodes to package
+    needs: [prepare, merge]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Read the tree
+        id: list
+        run: |
+          set -euo pipefail
+          matrix=$(jq -c '[.versions[] | select((gsub("[^:]"; "") | length) == 2) | split(":") | {node: .[0], mc: .[1]}]' versions.json)
+          echo "matrix={\"include\":$matrix}" >> "$GITHUB_OUTPUT"
+
+  jars:
+    name: Package ${{ matrix.node }}
+    needs: [merge, nodes]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.nodes.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Read the JDK
+        id: jdk
+        run: |
+          set -euo pipefail
+          echo "jdk=$(jq -r '.build.jdk // 17' .github/metadata.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: |
+          set -euo pipefail
+          echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ steps.jdk.outputs.jdk }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ steps.jdk.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Build the node's jars
+        env:
+          NODE: ${{ matrix.node }}
+          MC: ${{ matrix.mc }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gradle_with_retries() {
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          gradle_with_retries ":${NODE}:productionJar" ":${NODE}:shadowJar" --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Stage the release names
+        env:
+          NODE: ${{ matrix.node }}
+          MC: ${{ matrix.mc }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          property="$(printf '%s' "${REPO#*/}" | tr '[:upper:]' '[:lower:]').version"
+          version="$(sed -n "s/^${property//./\\.}[[:space:]]*=[[:space:]]*\\(.*\\)$/\\1/p" gradle.properties | head -1)"
+          mapfile -t names < <(
+            meta=.github/metadata.json
+            prefix=$(jq -r '.release.prefix // ""' "$meta")
+            fmt=$(jq -r '.release.nameFormat // "{loader}-{mc}-{version}{deobf}.jar"' "$meta")
+            variants=$(jq -r '(.release.variants // [""])[]' "$meta")
+            loader="${NODE##*-}"
+            while IFS= read -r variant; do
+              [[ -z "$variant" && $(jq '.release.variants // [] | length' "$meta") -gt 0 ]] && continue
+              name="$prefix$fmt"
+              name=${name//\{loader\}/$loader}
+              name=${name//\{mc\}/$MC}
+              name=${name//\{version\}/$version}
+              name=${name//\{deobf\}/$variant}
+              printf '%s\n' "$name"
+            done <<<"$variants"
+          )
+          mkdir -p dist
+          for name in "${names[@]}"; do
+            found="$(find . -name "$name" -not -path './.gradle/*' -not -path './dist/*' -print -quit)"
+            if [[ -z "$found" ]]; then
+              echo "::error::${NODE} produced no ${name}; the release cannot ship a node whose jar this build never wrote"
+              find "versions/$NODE/build/libs" -maxdepth 1 -name '*.jar' -printf '  saw %f\n' 2> /dev/null || true
+              exit 1
+            fi
+            cp "$found" "dist/${name}"
+          done
+          ls -l dist
+
+      - name: Keep the node's jars
+        uses: actions/upload-artifact@v4
+        with:
+          name: jars-${{ matrix.node }}
+          path: dist/*.jar
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    name: Tag and publish
+    needs: [prepare, merge, nodes, jars]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Read the plan
+        id: plan
+        env:
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          set -euo pipefail
+          echo "version=$(jq -r .version <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+          echo "tag=$(jq -r .tag <<<"$PLAN")" >> "$GITHUB_OUTPUT"
+
+      - name: Configure git
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Collect the node jars
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jars-*
+          path: build/artifacts
+          merge-multiple: true
+
+      - name: Verify and tag
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          property="$(printf '%s' "${REPO#*/}" | tr '[:upper:]' '[:lower:]').version"
+          DECLARED="$(sed -n "s/^${property//./\\.}[[:space:]]*=[[:space:]]*\\(.*\\)$/\\1/p" gradle.properties | head -1)"
+          if [[ "$DECLARED" != "$VERSION" ]]; then
+            echo "::error::main declares version ${DECLARED:-none} after promotion, not $VERSION; nothing was tagged or published"
+            exit 1
+          fi
+
+          meta=.github/metadata.json
+          prefix=$(jq -r '.release.prefix // ""' "$meta")
+          fmt=$(jq -r '.release.nameFormat // "{loader}-{mc}-{version}{deobf}.jar"' "$meta")
+          mapfile -t variants < <(jq -r '(.release.variants // [""])[]' "$meta")
+          : > /tmp/expected.txt
+          while IFS= read -r node; do
+            [[ -z "$node" ]] && continue
+            mc="${node%-*}"
+            loader="${node##*-}"
+            for variant in "${variants[@]}"; do
+              name="$prefix$fmt"
+              name=${name//\{loader\}/$loader}
+              name=${name//\{mc\}/$mc}
+              name=${name//\{version\}/$VERSION}
+              name=${name//\{deobf\}/$variant}
+              printf '%s\n' "$name"
+            done
+          done < <(jq -r '.versions[] | select((gsub("[^:]"; "") | length) == 2) | split(":")[0]' versions.json) \
+            >> /tmp/expected.txt
+
+          sort -o /tmp/expected.txt /tmp/expected.txt
+          find build/artifacts -maxdepth 1 -type f -name '*.jar' -printf '%f\n' | sort > /tmp/staged.txt
+          if ! diff -u /tmp/expected.txt /tmp/staged.txt; then
+            echo "::error::build/artifacts does not hold exactly the jars v$VERSION ships (expected on the left, staged on the right)"
+            exit 1
+          fi
+
+          find build/artifacts -maxdepth 1 -type f -name '*.jar' -print0 \
+            | sort -z | xargs -0 sha256sum > build/artifacts/SHA256SUMS.txt
+
+          if git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null; then
+            echo "::notice::v$VERSION is already tagged; this run only has to publish it"
+          else
+            git tag "v$VERSION"
+            git push origin "refs/tags/v$VERSION"
+            echo "tagged v$VERSION"
+          fi
+
+      - name: Publish the release
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          awk '
+            BEGIN { incomment = 0; started = 0; n = 0 }
+            {
+              line = $0; s = line
+              sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+              if (started) { buf[++n] = line; next }
+              if (incomment) { if (s ~ /-->/) incomment = 0; next }
+              if (s == "") next
+              if (s ~ /^<!--/) { if (s !~ /-->/) incomment = 1; next }
+              if (s ~ /^# /) next
+              started = 1; buf[++n] = line
+            }
+            END { for (i = 1; i <= n; i++) print buf[i] }
+          ' CHANGELOG.md | sed -e '/./,$!d' | tac | sed -e '/./,$!d' | tac > /tmp/release-notes.md
+
+          content=""
+          for product in appimages mc-mods-stonecutter; do
+            content+=$(gh api "repos/kirjorjos/ci/contents/$product/consumers.jsonl" \
+              --jq .content | tr -d '\n' | base64 -d)$'\n'
+          done
+          mapfile -t TARGETS < <(
+            jq -r --arg repo "$REPO" \
+              'select(.repo == $repo) | .types[]? | select(startswith("release/")) | split("/")[1]' \
+              <<<"$content"
+          )
+          if (( ${#TARGETS[@]} == 0 )); then
+            echo "::error::$REPO lists no release/* type in kirjorjos/ci"
+            exit 1
+          fi
+
+          mapfile -t ASSETS < <(
+            find build/artifacts -maxdepth 1 -type f \
+              \( -name '*.jar' -o -name 'SHA256SUMS.txt' \) -print | sort
+          )
+          if (( ${#ASSETS[@]} == 0 )); then
+            echo "::error::no release artifacts found in build/artifacts"
+            exit 1
+          fi
+
+          for target in "${TARGETS[@]}"; do
+            case "$target" in
+              gh)
+                if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+                  echo "::notice::$TAG already has a release; attaching this run's assets to it"
+                else
+                  gh release create "$TAG" --repo "$REPO" --verify-tag --draft \
+                    --title "${REPO#*/} $VERSION" --notes-file /tmp/release-notes.md
+                fi
+                uploaded=0
+                for asset in "${ASSETS[@]}"; do
+                  for attempt in 1 2 3 4 5; do
+                    if gh release upload "$TAG" "$asset" --repo "$REPO" --clobber; then
+                      break
+                    fi
+                    if (( attempt == 5 )); then
+                      echo "::error::could not attach $(basename "$asset") after five attempts"
+                      exit 1
+                    fi
+                    echo "::warning::retrying $(basename "$asset") after attempt $attempt"
+                    sleep $(( attempt * 20 ))
+                  done
+                  uploaded=$(( uploaded + 1 ))
+                  if (( uploaded % 20 == 0 )); then
+                    echo "attached $uploaded of ${#ASSETS[@]}"
+                    sleep 20
+                  fi
+                  sleep 1
+                done
+                echo "staged $TAG with $uploaded asset(s)"
+                ;;
+              *)
+                echo "::error::unknown release target '$target' for $REPO"
+                exit 1
+                ;;
+            esac
+          done
+
+          if ./gradlew -q help --task publish > /dev/null 2>&1; then
+            ./gradlew publish --no-daemon --console=plain \
+              -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+              -Dorg.gradle.worker.jvmargs="-Xmx2g"
+          else
+            echo "::notice::$REPO registers no publish task; GitHub Packages is skipped"
+          fi
+
+          for target in "${TARGETS[@]}"; do
+            case "$target" in
+              gh)
+                gh release edit "$TAG" --repo "$REPO" --draft=false
+                echo "published $TAG"
+                ;;
+            esac
+          done
+
+  close-issues:
+    name: Close the issues this release fixes
+    needs: [prepare, publish]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PLAN: ${{ needs.prepare.outputs.plan }}
+    steps:
+      - name: Close every fixed-in-dev issue
+        run: |
+          set -euo pipefail
+          tag=$(jq -r .tag <<<"$PLAN")
+          [[ -n "$tag" && "$tag" != null ]] || { echo "::error::the plan has no tag"; exit 1; }
+          gh label create resolved --repo "$REPO" --color 8250df \
+            --description 'Fixed and shipped; the issue closed at its release' --force > /dev/null
+
+          mapfile -t issues < <(gh issue list --repo "$REPO" --label fixed-in-dev --state open \
+            --limit 200 --json number --jq '.[].number')
+          if (( ${#issues[@]} == 0 )); then
+            echo "no open issue is marked fixed-in-dev; nothing to close"
+            exit 0
+          fi
+
+          for n in "${issues[@]}"; do
+            marker="<!-- minecheck-released:$tag -->"
+            if gh api "repos/$REPO/issues/$n/comments?per_page=100" --paginate \
+                 --jq --arg m "$marker" '.[] | select((.body // "") | contains($m)) | .id' | grep -q .; then
+              echo "#$n already records $tag"
+            else
+              gh api -X POST "repos/$REPO/issues/$n/comments" \
+                -f body="$(printf '%s\n\n**Shipped in %s.** The fix is on `main` from this release.' "$marker" "$tag")" \
+                > /dev/null
+            fi
+            gh issue edit "$n" --repo "$REPO" --remove-label fixed-in-dev --add-label resolved > /dev/null
+            gh issue close "$n" --repo "$REPO" --reason completed > /dev/null
+            echo "#$n closed: shipped in $tag"
+          done
+
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+
+      - name: Clear the pending release notes
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PLAN: ${{ needs.prepare.outputs.plan }}
+        run: |
+          set -euo pipefail
+          set -euo pipefail
+          REPO="${REPO:?}"
+          DEV="${DEV:-development}"
+          version=$(jq -r .version <<<"$PLAN")
+          current=$(gh api "repos/$REPO/contents/CHANGELOG.md?ref=$DEV")
+          text=$(jq -r .content <<<"$current" | base64 -d)
+          sha=$(jq -r .sha <<<"$current")
+          tmp=$(mktemp)
+          printf '%s' "$text" > "$tmp"
+          cleared=$(awk '
+            BEGIN { incomment = 0 }
+            {
+              line = $0; s = line
+              sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+              if (incomment) { print line; if (index(s, "-->") > 0) incomment = 0; next }
+              if (substr(s, 1, 4) == "<!--") { print line; if (index(s, "-->") == 0) incomment = 1; next }
+              if (s == "" || substr(s, 1, 2) == "# ") { print line; next }
+              exit
+            }
+          ' "$tmp" | awk '
+            { lines[NR] = $0; if ($0 ~ /[^[:space:]]/) last = NR }
+            END { for (i = 1; i <= last; i++) print lines[i] }
+          ')
+          rm -f "$tmp"
+          a=$(printf '%s' "$text" | sed -e 's/[[:space:]]*$//')
+          b=$(printf '%s' "$cleared" | sed -e 's/[[:space:]]*$//')
+          if [[ "$a" == "$b" ]]; then
+            echo "$DEV: changelog already clear"
+          else
+            content=$(printf '%s\n' "$cleared" | base64 | tr -d '\n')
+            payload=$(jq -n --arg message "Clear the release notes after v$version" \
+              --arg content "$content" --arg sha "$sha" --arg branch "$DEV" \
+              '{message: $message, content: $content, sha: $sha, branch: $branch}')
+            printf '%s' "$payload" > /tmp/changelog-reset.json
+            gh api -X PUT "repos/$REPO/contents/CHANGELOG.md" \
+              --input /tmp/changelog-reset.json >/dev/null
+            echo "$DEV: release notes cleared after v$version"
+          fi
+
+  cleanup:
+    name: Clean up failed release
+    needs: [prepare, merge, nodes, jars, publish, close-issues]
+    if: ${{ always() && inputs.dry_run != true && (failure() || cancelled()) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      PLAN: ${{ needs.prepare.outputs.plan }}
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Resolve the partial release
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          set -euo pipefail
+          REPO="${REPO:?}"
+          PROPERTY="$(printf '%s' "${REPO##*/}" | tr '[:upper:]' '[:lower:]').version"
+          APP="${APP_TOKEN:-}"
+          raw_plan="${PLAN:-}"
+          [[ "$raw_plan" == "null" ]] && raw_plan=""
+
+          plan_get() {
+            [[ -z "$raw_plan" ]] && return 0
+            jq -r "$1 // empty" <<<"$raw_plan" 2>/dev/null || true
+          }
+
+          gh_retry() {
+            local attempts=5 attempt out status
+            for (( attempt = 1; attempt <= attempts; attempt++ )); do
+              if out=$(gh "$@" 2>&1); then
+                printf '%s' "$out"
+                return 0
+              fi
+              status=$?
+              if (( attempt < attempts )); then
+                echo "::warning::gh ${*:1:2} failed (attempt $attempt); retrying" >&2
+                sleep $(( attempt * 5 ))
+              fi
+            done
+            echo "gh ${*:1:2} failed: $out" >&2
+            return 1
+          }
+
+          gh_app_retry() {
+            GH_TOKEN="$APP" gh_retry "$@"
+          }
+
+          remote_file() {
+            gh api "repos/$REPO/contents/$2?ref=$1" \
+              -H "Accept: application/vnd.github.raw" 2>/dev/null || true
+          }
+
+          project_version() {
+            local text match
+            text=$(remote_file "$1" gradle.properties)
+            [[ -z "$text" ]] && return 0
+            match=$(grep -m1 -E "^${PROPERTY//./\\.}[[:space:]]*=[[:space:]]*[^[:space:]]+" <<<"$text" || true)
+            [[ -z "$match" ]] && return 0
+            sed -E 's/^[^=]*=[[:space:]]*([^[:space:]]+).*$/\1/' <<<"$match"
+          }
+
+          write_version() {
+            local version="$1" current text updated content payload sha
+            current=$(GH_TOKEN="$APP" gh api "repos/$REPO/contents/gradle.properties?ref=development")
+            text=$(jq -r .content <<<"$current" | base64 -d)
+            sha=$(jq -r .sha <<<"$current")
+            updated=$(printf '%s' "$text" | sed -E "0,/^${PROPERTY//./\\.}[[:space:]]*=.*$/{s/^${PROPERTY//./\\.}[[:space:]]*=.*$/${PROPERTY}=${version}/}"; printf x)
+            updated=${updated%x}
+            if [[ "$updated" == "$text" ]]; then
+              return 0
+            fi
+            content=$(printf '%s' "$updated" | base64 | tr -d '\n')
+            payload=$(jq -n --arg message "Restore version $version after failed release" \
+              --arg content "$content" --arg sha "$sha" --arg branch development \
+              '{message: $message, content: $content, sha: $sha, branch: $branch}')
+            printf '%s' "$payload" > /tmp/cleanup-version.json
+            GH_TOKEN="$APP" gh_retry api -X PUT "repos/$REPO/contents/gradle.properties" \
+              --input /tmp/cleanup-version.json --repo "$REPO" >/dev/null
+          }
+
+          close_issues() {
+            local tag="$1" marker listed n comments
+            marker="<!-- minecheck-released:$tag -->"
+            gh_retry label create resolved --repo "$REPO" --color 8250df \
+              --description "Fixed and shipped; the issue closed at its release" --force >/dev/null
+            listed=$(gh_retry issue list --repo "$REPO" --label fixed-in-dev \
+              --state open --limit 200 --json number)
+            while IFS= read -r n; do
+              [[ -z "$n" ]] && continue
+              comments=$(gh_retry api "repos/$REPO/issues/$n/comments?per_page=100")
+              if ! jq -e --arg m "$marker" '.[] | select((.body // "") | contains($m))' <<<"$comments" >/dev/null 2>&1; then
+                gh_retry api -X POST "repos/$REPO/issues/$n/comments" \
+                  -f "body=$(printf '%s\n\n**Shipped in %s.** The fix is on `main` from this release.' "$marker" "$tag")" >/dev/null
+              fi
+              gh_retry issue edit "$n" --repo "$REPO" --remove-label fixed-in-dev --add-label resolved >/dev/null
+              gh_retry issue close "$n" --repo "$REPO" --reason completed >/dev/null
+              echo "::warning::#$n closed during cleanup: shipped in $tag"
+            done < <(jq -r '.[].number' <<<"$listed" 2>/dev/null)
+          }
+
+          header_only() {
+            local file="$1" out
+            out=$(awk '
+              BEGIN { incomment = 0 }
+              {
+                line = $0; s = line
+                sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s)
+                if (incomment) { print line; if (index(s, "-->") > 0) incomment = 0; next }
+                if (substr(s, 1, 4) == "<!--") { print line; if (index(s, "-->") == 0) incomment = 1; next }
+                if (s == "" || substr(s, 1, 2) == "# ") { print line; next }
+                exit
+              }
+            ' "$file")
+            printf '%s\n' "$out" | awk '
+              { lines[NR] = $0; if ($0 ~ /[^[:space:]]/) last = NR }
+              END { for (i = 1; i <= last; i++) print lines[i] }
+            '
+          }
+
+          clear_changelog() {
+            local version="$1" current text tmp cleared content payload sha
+            current=$(gh_retry api "repos/$REPO/contents/CHANGELOG.md?ref=development")
+            text=$(jq -r .content <<<"$current" | base64 -d)
+            sha=$(jq -r .sha <<<"$current")
+            tmp=$(mktemp)
+            printf '%s' "$text" > "$tmp"
+            cleared=$(header_only "$tmp")
+            rm -f "$tmp"
+            local a b
+            a=$(printf '%s' "$text" | sed -e 's/[[:space:]]*$//')
+            b=$(printf '%s' "$cleared" | sed -e 's/[[:space:]]*$//')
+            if [[ "$a" == "$b" ]]; then
+              echo "development: changelog already clear"
+              return 0
+            fi
+            content=$(printf '%s' "$cleared" | base64 | tr -d '\n')
+            payload=$(jq -n --arg message "Clear the release notes after v$version" \
+              --arg content "$content" --arg sha "$sha" --arg branch development \
+              '{message: $message, content: $content, sha: $sha, branch: $branch}')
+            printf '%s' "$payload" > /tmp/cleanup-changelog.json
+            GH_TOKEN="$APP" gh_retry api -X PUT "repos/$REPO/contents/CHANGELOG.md" \
+              --input /tmp/cleanup-changelog.json --repo "$REPO" >/dev/null
+            echo "development: release notes cleared after v$version"
+          }
+
+          main_version=$(project_version main)
+          dev_version=$(project_version development)
+          plan_version=$(plan_get .version)
+          target_version="${plan_version:-$main_version}"
+          target_tag=$(plan_get .tag)
+          if [[ -z "$target_tag" && -n "$target_version" ]]; then
+            target_tag="v$target_version"
+          fi
+
+          open_prs=$(gh pr list --repo "$REPO" --base main --head development \
+            --state open --json number 2>/dev/null || echo '[]')
+          while IFS= read -r pr; do
+            [[ -z "$pr" ]] && continue
+            gh_retry pr close "$pr" --repo "$REPO" >/dev/null
+            echo "::warning::closed promotion PR #$pr from the failed run"
+          done < <(jq -r '.[].number' <<<"$open_prs" 2>/dev/null)
+
+          promoted=false
+          if [[ -n "$plan_version" && "$main_version" == "$plan_version" ]]; then
+            promoted=true
+          fi
+          if [[ "$promoted" != true && -n "$main_version" && -n "$dev_version" && "$dev_version" != "$main_version" ]]; then
+            restore=$(plan_get .current)
+            [[ -n "$restore" ]] || restore="$main_version"
+            if [[ -n "$restore" && "$restore" != "$dev_version" ]]; then
+              write_version "$restore"
+              echo "::warning::development: version $dev_version put back to $restore; the failed run did not promote it"
+            fi
+          fi
+
+          published=false
+          if [[ -n "$target_tag" ]]; then
+            release_out=""
+            if release_out=$(gh release view "$target_tag" --repo "$REPO" --json isDraft,tagName 2>&1); then
+              draft=$(jq -r '.isDraft // false' <<<"$release_out")
+              if [[ "$draft" == true ]]; then
+                gh_retry release delete "$target_tag" --repo "$REPO" --yes >/dev/null
+                echo "::warning::deleted draft release $target_tag from the failed run"
+              else
+                published=true
+              fi
+            elif [[ "${release_out,,}" != *"not found"* ]]; then
+              echo "::error::could not inspect release $target_tag: $release_out" >&2
+              exit 1
+            fi
+
+            if [[ "$published" != true ]]; then
+              tag_out=""
+              if tag_out=$(gh api "repos/$REPO/git/ref/tags/$target_tag" 2>&1); then
+                gh_retry api -X DELETE "repos/$REPO/git/refs/tags/$target_tag" >/dev/null
+                echo "::warning::deleted tag $target_tag from the failed run"
+              elif [[ "${tag_out,,}" != *"not found"* ]]; then
+                echo "::error::could not inspect tag $target_tag: $tag_out" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          if [[ "$published" == true && -n "$plan_version" ]]; then
+            if [[ -n "$target_tag" ]]; then
+              close_issues "$target_tag"
+            fi
+            clear_changelog "$target_version"
+          fi
+          echo "cleanup complete"

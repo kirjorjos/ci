@@ -1,0 +1,42 @@
+name: Ruleset contexts
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rulesets
+  cancel-in-progress: false
+
+jobs:
+  rulesets:
+    name: Ruleset contexts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mint the app token
+        id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-administration: write
+
+      - name: Explain a missing Administration permission
+        if: steps.app.outcome == 'failure'
+        run: |
+          echo "::error::The app installation does not grant Administration: write, so this job cannot read any ruleset or Actions policy. Grant it on the app's permissions page, then accept the updated installation request; the next scheduled run picks it up. No fallback exists - the workflow token can read neither, and the policies API has no read-only permission."
+          exit 1
+
+      - name: Compare every ruleset and event policy against its workflows
+        if: steps.app.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: bash .github/scripts/rulesets.sh

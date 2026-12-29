@@ -1,0 +1,399 @@
+name: Post-merge screenshot baselines
+
+on:
+  push:
+    branches: ["development"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: screenshot-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  slot:
+    name: Wait for the slot
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      checks: write
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
+    steps:
+      - name: Stop when this push is the chore's own
+        id: guard
+        env:
+          SUBJECT: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != "workflow_dispatch" ]]; then
+            subject="${SUBJECT%%$'\n'*}"
+            if [[ "$subject" == "chore: sync screenshot baselines"* ]]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "The head commit is this chore - stopping instead of looping."
+              exit 0
+            fi
+            if [[ "$ACTOR" == *"[bot]"* ]]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Pushed by $ACTOR, which is this chore's own identity - stopping."
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Mint an app token
+        id: app
+        if: steps.guard.outputs.skip == 'false'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        if: steps.guard.outputs.skip == 'false'
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Wait for the grant
+        if: steps.guard.outputs.skip == 'false'
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          mode: take-chore
+          sha: ${{ github.sha }}
+          target: ${{ github.ref_name }}
+
+  plan:
+    name: Plan the sync
+    needs: slot
+    if: needs.slot.outputs.skip != 'true'
+    runs-on: ubuntu-22.04
+    outputs:
+      found: ${{ steps.pr.outputs.found }}
+      number: ${{ steps.pr.outputs.number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      issue: ${{ steps.pr.outputs.issue }}
+      mc: ${{ steps.pr.outputs.mc }}
+      mode: ${{ steps.manifest.outputs.mode }}
+      run_id: ${{ steps.manifest.outputs.run_id }}
+      versions: ${{ steps.scope.outputs.versions }}
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Resolve the merged pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq 'map(select(.merged_at != null)) | .[0] // empty')"
+          if [[ -z "$pr" ]]; then
+            echo "No merged pull request is associated with $SHA - nothing to do."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "number=$(jq -r '.number' <<<"$pr")" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(jq -r '.head.sha' <<<"$pr")" >> "$GITHUB_OUTPUT"
+          head_ref="$(jq -r '.head.ref' <<<"$pr")"
+          echo "issue=$(sed -n 's|^\(.*/\)\{0,1\}development-issue-\([0-9][0-9]*\(+[0-9][0-9]*\)*\)$|\2|p' <<<"$head_ref")" \
+            >> "$GITHUB_OUTPUT"
+          echo "mc=${BRANCH%%/development}" >> "$GITHUB_OUTPUT"
+
+      - name: Look for the run's mismatch manifest
+        id: manifest
+        if: steps.pr.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          run_id="$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=50" \
+            --jq '[.workflow_runs[] | select(.name == "PR validation")] | sort_by(.created_at) | reverse | .[0].id // empty')"
+          if [[ -z "$run_id" ]]; then
+            echo "mode=rederive" >> "$GITHUB_OUTPUT"
+            echo "No PR validation run for $HEAD_SHA - the captures have to be made again."
+            exit 0
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          live="$(gh api "repos/$REPO/actions/runs/$run_id/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.name == "changed-baselines" and (.expired | not))] | length')"
+          if [[ "$live" == "0" ]]; then
+            echo "mode=rederive" >> "$GITHUB_OUTPUT"
+            echo "Run $run_id has no readable changed-baselines artifact - the captures have to be made again."
+            exit 0
+          fi
+          echo "mode=artifact" >> "$GITHUB_OUTPUT"
+
+      - name: Read the versions the merged work touched
+        id: scope
+        if: steps.pr.outputs.found == 'true' && steps.manifest.outputs.mode == 'rederive'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          ISSUES: ${{ steps.pr.outputs.issue }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ISSUES" ]]; then
+            echo "::notice::the merged branch names no issue, so the re-render runs every node in the tree"
+            echo "versions=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          union=""
+          wants_all=false
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
+            field="$(awk '
+              /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+              grab && /^### / { exit }
+              grab { print }
+            ' <<<"$body")"
+            found="$(tr ',' '\n' <<<"$field" | tr -d ' \t' | sed '/^$/d' | paste -sd, -)"
+            if [[ -z "$found" ]]; then
+              echo "::notice::issue #$issue names no affected version, so the re-render runs every node in the tree"
+              wants_all=true
+            elif [[ "$found" == 'all' ]]; then
+              wants_all=true
+            else
+              union="${union:+$union,}$found"
+            fi
+          done < <(tr '+' '\n' <<<"$ISSUES")
+          if [[ "$wants_all" == 'true' ]]; then
+            versions=""
+          else
+            versions="$(tr ',' '\n' <<<"$union" | sed '/^$/d' | awk '!seen[$0]++' | paste -sd, -)"
+          fi
+          echo "Re-deriving: ${versions:-every node in the tree}"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+  render:
+    name: Re-derive the captures
+    needs: [slot, plan]
+    if: >-
+      needs.plan.outputs.found == 'true' &&
+      needs.plan.outputs.mode == 'rederive'
+    uses: kirjorjos/ci/.github/workflows/type-node-matrix.yml@mc-mods-stonecutter/v1
+    with:
+      checkout_ref: ${{ needs.plan.outputs.head_sha }}
+      compare_baselines: ${{ github.ref_name }}
+      minecraft_versions: ${{ needs.plan.outputs.versions }}
+
+  sync:
+    name: Sync the mismatched baselines
+    needs: [slot, plan, render]
+    if: always() && needs.plan.outputs.found == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      - name: Download the mismatch manifest
+        id: artifacts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.plan.outputs.mode == 'artifact' && needs.plan.outputs.run_id || github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mismatch"
+          if ! gh run download "$RUN_ID" --repo "$REPO" -n changed-baselines \
+            -D "$RUNNER_TEMP/mismatch"; then
+            echo "::warning::run $RUN_ID has no changed-baselines artifact to read"
+            exit 1
+          fi
+          if [[ ! -s "$RUNNER_TEMP/mismatch/manifest.jsonl" ]]; then
+            echo "No screenshot mismatches were reported - nothing to sync."
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Apply the manifest to the committed tree
+        id: apply
+        if: >-
+          steps.artifacts.outcome == 'success' &&
+          steps.artifacts.outputs.empty != 'true' &&
+          (needs.plan.outputs.mode == 'artifact' || needs.render.result == 'success')
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.plan.outputs.mode == 'artifact' && needs.plan.outputs.run_id || github.run_id }}
+          MANIFEST: ${{ runner.temp }}/mismatch/manifest.jsonl
+        run: |
+          set -euo pipefail
+          changed=0
+          while IFS=$'\t' read -r node path kind; do
+            [[ -n "${path:-}" ]] || continue
+            if [[ -z "${node:-}" ]]; then
+              echo "::warning::$path names no capture leg, so its picture cannot be fetched"
+              continue
+            fi
+            case "$kind" in
+              deletion)
+                if [[ -f "$path" ]]; then
+                  git rm -f -- "$path" >/dev/null
+                  echo "removed $path"
+                  changed=1
+                fi
+                ;;
+              addition | change)
+                captures="$RUNNER_TEMP/captures/$node"
+                if [[ ! -d "$captures" ]]; then
+                  gh run download "$RUN_ID" --repo "$REPO" -n "screenshots-$node" -D "$captures" \
+                    || echo "::warning::no screenshots-$node artifact in run $RUN_ID"
+                fi
+                name="$(basename "$path")"
+                src="$(find "$captures" -path "*/screenshots/$name" -type f -print -quit 2>/dev/null || true)"
+                if [[ -z "$src" ]]; then
+                  echo "::warning::no capture named $name in $node's artifact"
+                  continue
+                fi
+                mkdir -p "$(dirname "$path")"
+                cp "$src" "$path"
+                echo "wrote $path from $src"
+                changed=1
+                ;;
+              *)
+                echo "::warning::unknown class '$kind' for $path"
+                ;;
+            esac
+          done < <(jq -r '[(.node // ""), .path, .class] | @tsv' "$MANIFEST")
+          for captures in "$RUNNER_TEMP"/captures/*; do
+            [[ -d "$captures" ]] || continue
+            node="$(basename "$captures")"
+            src="$(find "$captures" -path '*/screenshots/profile.json' -type f -print -quit 2>/dev/null || true)"
+            [[ -n "$src" ]] || continue
+            while IFS= read -r dir; do
+              [[ -n "$dir" ]] || continue
+              path="$dir/profile.json"
+              if cmp -s "$src" "$path"; then
+                continue
+              fi
+              mkdir -p "$dir"
+              cp "$src" "$path"
+              echo "wrote $path from $src"
+              changed=1
+            done < <(jq -r --arg node "$node" 'select(.node == $node) | .path' "$MANIFEST" \
+              | while IFS= read -r picture; do dirname "$picture"; done | sort -u)
+          done
+          if [[ "$changed" == "0" ]]; then
+            echo "The manifest named nothing this tree still needs - nothing to write."
+          fi
+
+      - name: Say so when neither the run nor the re-render left a manifest
+        if: >-
+          always() &&
+          needs.plan.outputs.mode == 'rederive' &&
+          (needs.render.result != 'success' || steps.artifacts.outcome != 'success')
+        run: |
+          set -euo pipefail
+          echo "::warning::the PR validation run for ${{ needs.plan.outputs.head_sha }} has no readable changed-baselines artifact, and the re-render in this run ended ${{ needs.render.result }} with no manifest to apply (${{ steps.artifacts.outcome }}), so ${{ github.ref_name }} still commits the pictures that merge replaced. Re-run PR validation for that commit, then push to this line again and this chore applies them."
+
+      - name: Commit and push the synced baselines
+        id: commit
+        if: needs.plan.outputs.found == 'true'
+        run: |
+          set -euo pipefail
+          roots=(tests/baselines)
+          while IFS= read -r dir; do
+            roots+=("versions/tests/$dir/baselines")
+          done < <(git ls-tree -d --name-only HEAD -- versions/tests/ 2>/dev/null | sed 's|versions/tests/||')
+          status="$(git status --porcelain -- "${roots[@]}")"
+          if [[ -z "$status" ]]; then
+            echo "The committed pictures already match what this merge produced - nothing to commit."
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s\n' "$status"
+          git add -A -- "${roots[@]}"
+          git -c user.name="ci-pipeline-commits[bot]" \
+              -c user.email="ci-pipeline-commits[bot]@users.noreply.github.com" \
+              commit -m "chore: sync screenshot baselines (${{ needs.plan.outputs.mc }})"
+          git push origin "HEAD:${{ github.ref_name }}"
+          echo "committed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Comment the source issue
+        if: needs.plan.outputs.found == 'true' && needs.plan.outputs.issue != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ needs.plan.outputs.issue }}
+          MC: ${{ needs.plan.outputs.mc }}
+          PR: ${{ needs.plan.outputs.number }}
+        run: |
+          set -euo pipefail
+          body="closed in \`$MC\` by PR #$PR"
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            if gh api "repos/$REPO/issues/$issue/comments" --paginate --jq '.[].body' \
+              | grep -F "$body" >/dev/null; then
+              echo "Issue #$issue already records this merge."
+            else
+              jq -n --arg body "$body" '{body: $body}' \
+                | gh api "repos/$REPO/issues/$issue/comments" --input - >/dev/null
+              echo "Commented #$issue: $body"
+            fi
+
+            gh issue edit "$issue" --repo "$REPO" --remove-label unaddressed >/dev/null 2>&1 || true
+          done < <(tr '+' '\n' <<<"$ISSUE")
+
+  release:
+    name: Release the slot
+    needs: [slot, sync]
+    if: always() && needs.slot.outputs.skip == 'false'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      checks: write
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Give the slot back
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          mode: release
+          sha: ${{ github.sha }}
+          target: ${{ github.ref_name }}

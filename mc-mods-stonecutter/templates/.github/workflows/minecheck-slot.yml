@@ -1,0 +1,39 @@
+name: Test slot
+on:
+  pull_request_target:
+    types: [closed, reopened, ready_for_review, synchronize]
+  push:
+    branches:
+      - "*/development"
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Clear a stuck holder on every line before reconciling.
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  checks: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: test-slot-scheduler
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    name: Test slot
+    uses: kirjorjos/ci/.github/workflows/slot.yml@mc-mods-stonecutter/v1
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
+      actions: write
+    secrets: inherit
+    with:
+      force: ${{ inputs.force || 'false' }}

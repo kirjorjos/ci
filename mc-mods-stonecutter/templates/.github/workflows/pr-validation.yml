@@ -1,0 +1,504 @@
+name: PR validation
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  packages: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: pr-validation-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  slot:
+    name: Wait for the slot
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.base.ref != 'main' &&
+      !endsWith(github.event.pull_request.base.ref, '/main')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      checks: write
+      pull-requests: write
+      issues: read
+    outputs:
+      mc: ${{ steps.take.outputs.mc }}
+      versions: ${{ steps.scope.outputs.versions }}
+    steps:
+      - name: Wait for the shared rules check
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          for _ in $(seq 1 60); do
+            runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.name | endswith("Validate PR rules"))]' 2> /dev/null || echo '[]')
+            [[ -n "$runs" ]] || runs='[]'
+
+            if jq -e 'any(.[]; .status == "completed" and
+              (.conclusion == "failure" or .conclusion == "cancelled"
+               or .conclusion == "timed_out" or .conclusion == "action_required"))' <<<"$runs" > /dev/null; then
+              echo "::error::the shared PR rules check did not pass; no suite runs for this PR"
+              exit 1
+            fi
+            if jq -e 'any(.[]; .status == "completed" and .conclusion == "success")' <<<"$runs" > /dev/null; then
+              echo "The shared PR rules check passed."
+              exit 0
+            fi
+            sleep 10
+          done
+
+          echo "::error::the shared PR rules check never appeared; kirjorjos/ci is not dispatching 'rules' for this repository"
+          exit 1
+
+      - name: Require a release label on every issue this branch closes
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BODY: ${{ github.event.pull_request.body }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          RELEASE_LABELS=("Enhancement/major" "Bug/major" "Enhancement/minor" "Bug/minor")
+          issues="$(sed -n 's|^\(.*/\)\{0,1\}development-issue-\([0-9][0-9]*\(+[0-9][0-9]*\)*\)$|\2|p' <<<"$HEAD_REF" | head -1)"
+          if [[ -z "$issues" ]]; then
+            issues="$(grep -oE '#[0-9]+' <<<"${BODY:-}" | head -1 | tr -d '#' || true)"
+          fi
+          if [[ -z "${issues:-}" ]]; then
+            echo "::error::pull request #$NUMBER names no issue, so no label can decide the release it ships in"
+            exit 1
+          fi
+          missing=()
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            names="$(gh api "repos/$REPO/issues/$issue" \
+              --jq '[.labels[]? | if type == "object" then .name else . end] | join(",")' 2> /dev/null || true)"
+            labelled=false
+            for label in "${RELEASE_LABELS[@]}"; do
+              if [[ ",$names," == *",$label,"* ]]; then
+                labelled=true
+                break
+              fi
+            done
+            if [[ "$labelled" != true ]]; then
+              body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
+              scope="$(awk '
+                /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+                grab && /^### / { exit }
+                grab { print }
+              ' <<<"$body" | tr ',' '\n' | tr -d ' \t' | sed '/^$/d' | sort -u | paste -sd, -)"
+              if [[ "$scope" == 'docs' ]]; then
+                echo "::notice::#$issue is scoped to docs; it ships no Minecraft version and needs no release label"
+                continue
+              fi
+              missing+=("#$issue")
+            fi
+          done < <(tr '+' '\n' <<<"$issues")
+          if (( ${#missing[@]} )); then
+            echo "::error::${missing[*]} carries none of ${RELEASE_LABELS[*]}. The release number is derived from those labels, so the issue cannot ship without one. Label the issue, then re-run this workflow: a label on the issue starts no pull request run of its own"
+            exit 1
+          fi
+          echo "Every issue this branch closes carries a release label."
+
+      - name: Require pending release notes in CHANGELOG.md
+        env:
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" != 'development' ]]; then
+            echo "$BASE is not development; the changelog gate does not apply."
+            exit 0
+          fi
+          changed="$(gh api "repos/$REPO/pulls/$NUMBER/files" --paginate | jq -r '.[].filename')"
+          if ! grep -qxF 'CHANGELOG.md' <<<"$changed"; then
+            echo "::error::CHANGELOG.md was not modified. The changelog policy requires every pull request into development to add or update pending release notes in CHANGELOG.md; a release aborts when CHANGELOG.md has no pending release notes."
+            exit 1
+          fi
+          pending="$(gh api "repos/$REPO/contents/CHANGELOG.md?ref=$HEAD_SHA" \
+            -H "Accept: application/vnd.github.raw" | awk '
+            BEGIN { in_comment = 0; pending = 0 }
+            {
+              line = $0
+              sub(/^[ \t]+/, "", line)
+              sub(/[ \t]+$/, "", line)
+              if (in_comment) {
+                if (index(line, "-->") > 0) in_comment = 0
+                next
+              }
+              if (line == "") next
+              if (substr(line, 1, 4) == "<!--") {
+                if (index(line, "-->") == 0) in_comment = 1
+                next
+              }
+              if (substr(line, 1, 2) == "# ") next
+              pending = 1
+              exit
+            }
+            END { if (pending) print "yes" }
+          ')"
+          if [[ -z "$pending" ]]; then
+            echo "::error::CHANGELOG.md has no pending release notes after its header comment. The changelog policy requires every pull request into development to add or update pending release notes (under ## Added, ## Changed or ## Fixed) in CHANGELOG.md; a release aborts when CHANGELOG.md has no pending release notes."
+            exit 1
+          fi
+          echo "CHANGELOG.md carries pending release notes."
+
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Checkout the base branch
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Read the affected versions
+        id: scope
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BODY: ${{ github.event.pull_request.body }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          issues="$(sed -n 's|^\(.*/\)\{0,1\}development-issue-\([0-9][0-9]*\(+[0-9][0-9]*\)*\)$|\2|p' <<<"$HEAD_REF" | head -1)"
+          if [[ -z "$issues" ]]; then
+            issues="$(grep -oE '#[0-9]+' <<<"${BODY:-}" | head -1 | tr -d '#' || true)"
+          fi
+          if [[ -z "${issues:-}" ]]; then
+            echo "::error::pull request #$NUMBER names no issue, so its matrix would have no version scope"
+            exit 1
+          fi
+          union=""
+          wants_all=false
+          while IFS= read -r issue; do
+            [[ -n "$issue" ]] || continue
+            body="$(gh api "repos/$REPO/issues/$issue" --jq '.body' 2> /dev/null || true)"
+            if [[ -z "$body" ]]; then
+              echo "::error::issue #$issue could not be read; cannot work out which versions this pull request affects"
+              exit 1
+            fi
+            field="$(awk '
+              /^### Affected Minecraft versions[[:space:]]*$/ { grab = 1; next }
+              grab && /^### / { exit }
+              grab { print }
+            ' <<<"$body")"
+            found="$(tr ',' '\n' <<<"$field" | tr -d ' \t' | sed '/^$/d' | paste -sd, -)"
+            if [[ -z "$found" ]]; then
+              echo "::error::issue #$issue has no 'Affected Minecraft versions' field; a pull request's matrix needs the versions it touches"
+              exit 1
+            fi
+            if [[ "$found" == 'all' ]]; then
+              wants_all=true
+            else
+              union="${union:+$union,}$found"
+            fi
+          done < <(tr '+' '\n' <<<"$issues")
+          if [[ "$wants_all" == 'true' ]]; then
+            echo "Issue(s) $issues ask for every version: the matrix runs the whole tree."
+            versions=""
+          else
+            versions="$(tr ',' '\n' <<<"$union" | sed '/^$/d' | awk '!seen[$0]++' | paste -sd, -)"
+            echo "Issues $issues affect: $versions"
+          fi
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the slot context
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/slot-context"
+          jq -n --arg pr "$PR_NUMBER" --arg sha "$SHA" --arg target "$BASE" --arg mc "${BASE%%/*}" \
+            '{pr: ($pr | tonumber), sha: $sha, target: $target, mc: $mc}' \
+            > "$RUNNER_TEMP/slot-context/pr.json"
+          cat "$RUNNER_TEMP/slot-context/pr.json"
+
+      - name: Upload the slot context
+        uses: actions/upload-artifact@v4
+        with:
+          name: slot-context
+          path: ${{ runner.temp }}/slot-context/pr.json
+          retention-days: 7
+
+      - name: Take a place in the queue and wait for the grant
+        id: take
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          mode: take
+          pr: ${{ github.event.pull_request.number }}
+          sha: ${{ github.event.pull_request.head.sha }}
+          target: ${{ github.event.pull_request.base.ref }}
+          compare: ${{ github.event.pull_request.base.ref }}
+          fork: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          head-repo: ${{ github.event.pull_request.head.repo.full_name }}
+
+  ci:
+    name: Build + tests
+    needs: [slot]
+    if: >-
+      always() &&
+      (needs.slot.result == 'success' ||
+       github.event.pull_request.base.ref == 'main' ||
+       endsWith(github.event.pull_request.base.ref, '/main'))
+    uses: kirjorjos/ci/.github/workflows/type-node-matrix.yml@mc-mods-stonecutter/v1
+    with:
+      checkout_ref: refs/pull/${{ github.event.pull_request.number }}/head
+      compare_baselines: ${{ github.event.pull_request.base.ref }}
+      minecraft_versions: ${{ needs.slot.outputs.versions || '' }}
+
+  apply:
+    name: Write the confirmed baselines
+    needs: [slot, ci]
+    if: >-
+      always() &&
+      needs.slot.result == 'success' &&
+      needs.ci.result == 'success' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - name: Download the mismatch manifest
+        id: manifest
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: changed-baselines
+          path: ${{ runner.temp }}/changed-baselines
+
+      - name: Read the manifest
+        id: plan
+        env:
+          MANIFEST: ${{ runner.temp }}/changed-baselines/manifest.jsonl
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$MANIFEST" ]]; then
+            echo "No capture diverged from the base branch - nothing to write."
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "any=true" >> "$GITHUB_OUTPUT"
+          nodes="$(jq -r '.node // ""' "$MANIFEST" | sed '/^$/d' | sort -u | paste -sd, -)"
+          for node in ${nodes//,/ }; do
+            if [[ ! "$node" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+              echo "::error::the manifest names a node that is not a safe artifact name: $node"
+              exit 1
+            fi
+          done
+          echo "nodes=$nodes" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the pull request's head
+        if: steps.plan.outputs.any == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Fetch the run's captures
+        if: steps.plan.outputs.any == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          NODES: ${{ steps.plan.outputs.nodes }}
+          CAPTURES: ${{ runner.temp }}/captures
+        run: |
+          set -euo pipefail
+          for node in ${NODES//,/ }; do
+            gh run download "$RUN_ID" --repo "$REPO" -n "screenshots-$node" \
+              -D "$RUNNER_TEMP/artifacts/$node" \
+              || { echo "::error::run $RUN_ID has no screenshots-$node artifact"; exit 1; }
+            src="$RUNNER_TEMP/artifacts/$node/versions/$node/run/client/screenshots"
+            if [[ ! -d "$src" ]]; then
+              echo "::error::the screenshots-$node artifact carries no captures in $src"
+              exit 1
+            fi
+            mkdir -p "$CAPTURES/$node"
+            cp -a "$src" "$CAPTURES/$node/"
+          done
+
+      - name: Set up the legacy build JDK
+        if: steps.plan.outputs.any == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        if: steps.plan.outputs.any == 'true'
+        run: echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 21
+        if: steps.plan.outputs.any == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Register the JDKs with Gradle
+        if: steps.plan.outputs.any == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s,%s\n' \
+            "$LEGACY_JAVA_HOME" "$JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Cache Gradle
+        if: steps.plan.outputs.any == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'versions.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Apply the manifest
+        id: sync
+        if: steps.plan.outputs.any == 'true'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./gradlew syncScreenshotBaselines --no-daemon --console=plain \
+            -Pminecheck.screenshots.manifest="$RUNNER_TEMP/changed-baselines/manifest.jsonl" \
+            -Pminecheck.screenshots.captures="$RUNNER_TEMP/captures" \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8"
+
+      - name: Mint an app token
+        id: app
+        if: steps.plan.outputs.any == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Commit and push the written baselines
+        id: commit
+        if: steps.plan.outputs.any == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" != development-issue-* ]]; then
+            echo "::error::$HEAD_REF is not a development-issue-* branch; refusing to push"
+            exit 1
+          fi
+          roots=(tests/baselines)
+          while IFS= read -r dir; do
+            roots+=("versions/tests/$dir/baselines")
+          done < <(git ls-tree -d --name-only HEAD -- versions/tests/ 2>/dev/null | sed 's|versions/tests/||')
+          status="$(git status --porcelain -- "${roots[@]}")"
+          if [[ -z "$status" ]]; then
+            echo "The head already carries these pictures - there is nothing to push."
+            exit 0
+          fi
+          printf '%s\n' "$status"
+          git add -A -- "${roots[@]}"
+          git -c user.name="ci-pipeline-commits[bot]" \
+              -c user.email="ci-pipeline-commits[bot]@users.noreply.github.com" \
+              commit -m "chore: sync screenshot baselines ($BASE)"
+          git -c core.hooksPath=/dev/null push \
+            "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:${HEAD_REF}"
+
+  release:
+    name: Release the slot
+    needs: [slot, ci]
+    if: always() && needs.slot.result == 'success'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      checks: write
+    steps:
+      - name: Mint an app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+
+      - name: Checkout the base branch
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Give the slot back
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/slot/run@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          mode: release
+          pr: ${{ github.event.pull_request.number }}
+          sha: ${{ github.event.pull_request.head.sha }}
+          target: ${{ github.event.pull_request.base.ref }}
+
+  gate:
+    name: Merge gate
+    needs: [slot, ci, apply]
+    if: >-
+      always() &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require the rules verdict and every suite
+        env:
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          echo "slot=${{ needs.slot.result }} ci=${{ needs.ci.result }} apply=${{ needs.apply.result }} base=$BASE"
+          if [[ "$BASE" == */main || "$BASE" == "main" ]]; then
+            if [[ "${{ needs.ci.result }}" != "success" ]]; then
+              echo "::error::the promotion's node matrix did not pass (${{ needs.ci.result }}); every node has to be green before a release merges it"
+              exit 1
+            fi
+            echo "Every node in the tree is green on the promotion head."
+            exit 0
+          fi
+          if [[ "${{ needs.slot.result }}" != "success" ]]; then
+            echo "::error::this pull request never reached a suite: the slot gate ended ${{ needs.slot.result }} (a rejected rules verdict fails it, and a skipped matrix is not a pass)"
+            exit 1
+          fi
+          if [[ "${{ needs.ci.result }}" != "success" ]]; then
+            echo "::error::the node matrix did not pass (${{ needs.ci.result }}); every node has to be green"
+            exit 1
+          fi
+          case "${{ needs.apply.result }}" in
+            success | skipped) ;;
+            *)
+              echo "::error::the confirmed baselines were not written to the head (${{ needs.apply.result }})"
+              exit 1
+              ;;
+          esac
+          echo "The rules verdict passed, every node's suite is green, and the head carries the pictures this run confirmed."

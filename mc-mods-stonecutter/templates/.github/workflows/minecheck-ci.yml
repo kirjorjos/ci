@@ -1,0 +1,27 @@
+name: Shared CI
+on:
+  pull_request:
+    branches-ignore:
+      - main
+      - "*/main"
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, closed]
+  push:
+    branches:
+      - "*/development"
+      - "*/main"
+      - "development-issue-*"
+  issues:
+    types: [opened, reopened, edited, closed]
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  packages: read
+  pull-requests: write
+  checks: write
+  issues: write
+jobs:
+  dispatch:
+    uses: kirjorjos/ci/.github/workflows/dispatch.yml@mc-mods-stonecutter/v1

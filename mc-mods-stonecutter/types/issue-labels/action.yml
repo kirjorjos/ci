@@ -1,0 +1,61 @@
+name: Issue lifecycle labels
+description: >-
+  Records where an issue is in its life through labels: a branch named for it removes
+  `unaddressed`, merging into development marks it `fixed-in-dev`, and the release carrying it to
+  main closes it with `resolved` (release.yml handles that last part, since it is not a pull
+  request event).
+inputs:
+  repo:
+    description: Repository the issue lives in, owner/name
+    required: true
+  mode:
+    description: >-
+      `branch` while a branch exists for the issue (removes `unaddressed`), `merged` once that
+      branch is merged into development (adds `fixed-in-dev`), `closed` for one issue just closed
+      (removes `unaddressed`, which cannot be true of a closed issue).
+    required: true
+  issue-number:
+    description: The issue a `closed` run is about. Empty reads the numbers from `branch` and
+      `pr-body` instead.
+    required: false
+    default: ""
+  branch:
+    description: >-
+      Branch to read issue numbers from, `development-issue-<n>[+<m>]`. A pull request's head ref
+      works here too; its body is read as well, because a retargeted or renamed pull request can
+      still name its issue there.
+    required: false
+    default: ""
+  pr-body:
+    description: A pull request's body, read for `Fixes #<n>`, `Closes #<n>` and `Resolves #<n>`.
+    required: false
+    default: ""
+  pending-label:
+    description: >-
+      Label meaning "no branch exists for this issue yet", taken off by both modes. Empty disables
+      it.
+    required: false
+    default: unaddressed
+  fixed-label:
+    description: Label applied to an issue whose branch merged into development. Empty disables it.
+    required: false
+    default: fixed-in-dev
+outputs:
+  issues:
+    description: Space-separated issue numbers the run applied a label to
+    value: ${{ steps.labels.outputs.issues }}
+runs:
+  using: composite
+  steps:
+    - name: Apply the lifecycle labels
+      id: labels
+      shell: bash
+      env:
+        REPO: ${{ inputs.repo }}
+        MODE: ${{ inputs.mode }}
+        BRANCH: ${{ inputs.branch }}
+        PR_BODY: ${{ inputs.pr-body }}
+        ISSUE_NUMBER: ${{ inputs.issue-number }}
+        PENDING_LABEL: ${{ inputs.pending-label }}
+        FIXED_LABEL: ${{ inputs.fixed-label }}
+      run: bash "${{ github.action_path }}/issue-labels.sh"

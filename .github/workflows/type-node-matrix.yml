@@ -1,0 +1,570 @@
+name: Node matrix
+
+on:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: Git ref to check out. Empty means the branch the run is on.
+        required: false
+        type: string
+        default: ''
+      compare_baselines:
+        description: Branch whose tests/baselines/ to compare screenshots against. Empty means the checked-out ref.
+        required: false
+        type: string
+        default: ''
+      minecraft_versions:
+        description: >-
+          Comma-separated Minecraft versions to test, e.g. `1.19.2,1.20.1`. Empty means every node in
+          `versions.json` - what a promotion runs, because nothing names a version for it.
+        required: false
+        type: string
+        default: ''
+      skip_versions:
+        description: >-
+          Comma-separated values a scope may name that are not Minecraft versions, e.g. `docs`. Naming
+          only those asks for no test leg - the formatting/plugin job still runs - which is the scope
+          for a change that touches no node. Naming one beside a real version just leaves it out.
+        required: false
+        type: string
+        default: 'docs,metadata'
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-22.04
+    outputs:
+      nodes: ${{ steps.read.outputs.nodes }}
+      skip: ${{ steps.read.outputs.skip }}
+      jdk: ${{ steps.read.outputs.jdk }}
+      checktask: ${{ steps.read.outputs.checktask }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Read the node list
+        id: read
+        env:
+          SELECTED: ${{ inputs.minecraft_versions }}
+          SKIP_VERSIONS: ${{ inputs.skip_versions }}
+        run: |
+          set -euo pipefail
+          file=versions.json
+          if [[ ! -f "$file" ]]; then
+            echo "::error::$file is missing; the stonecutter product builds one tree of nodes"
+            exit 1
+          fi
+          skip_list=",$(tr -d ' \t' <<<",$SKIP_VERSIONS"),"
+          skip=false
+          if [[ -n "${SELECTED//,/}" ]]; then
+            skip=true
+            for token in ${SELECTED//,/ }; do
+              case "$skip_list" in
+                *",$token,"*) ;;
+                *) skip=false ;;
+              esac
+            done
+          fi
+          all_nodes=$(jq -r '.versions[] | select((gsub("[^:]"; "") | length) == 2) | split(":")[0]' versions.json)
+          trim() {
+            local v="$1"
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            printf '%s' "$v"
+          }
+          skip_list=",${SKIP_VERSIONS//[[:space:]]/},"
+          wanted=()
+          IFS=',' read -ra raw_selected <<< "${SELECTED:-}"
+          for value in "${raw_selected[@]}"; do
+            value=$(trim "$value")
+            [[ -z "$value" ]] && continue
+            case "$skip_list" in *",$value,"*) continue ;; esac
+            wanted+=("$value")
+          done
+          nodes="$all_nodes"
+          if (( ${#wanted[@]} > 0 )); then
+            available=""
+            while IFS= read -r node; do
+              [[ -z "$node" ]] && continue
+              available+="${node%-*}"$'\n'
+            done <<< "$all_nodes"
+            unknown=()
+            for value in "${wanted[@]}"; do
+              if ! grep -qxF "$value" <<< "$available"; then unknown+=("$value"); fi
+            done
+            if (( ${#unknown[@]} > 0 )); then
+              joined=$(IFS=,; printf '%s' "${unknown[*]}" | sed 's/,/, /g')
+              echo "::error::no node in versions.json for: $joined"
+              exit 1
+            fi
+            filtered=""
+            while IFS= read -r node; do
+              [[ -z "$node" ]] && continue
+              for value in "${wanted[@]}"; do
+                if [[ "${node%-*}" == "$value" ]]; then
+                  filtered+="$node"$'\n'
+                  break
+                fi
+              done
+            done <<< "$all_nodes"
+            nodes="$filtered"
+          elif [[ -n "${SELECTED//[[:space:]]/}" ]]; then
+            nodes=""
+          fi
+          nodes=$(tr '\n' ' ' <<< "$nodes" | sed 's/ *$//')
+          if [[ -z "${nodes// /}" ]] && [[ "$skip" != true ]]; then
+            echo "::error::$file lists no nodes"
+            exit 1
+          fi
+          if [[ "$skip" == true ]] && [[ -n "${nodes// /}" ]]; then
+            echo "::error::$SELECTED names no Minecraft version but $file matched nodes for it"
+            exit 1
+          fi
+          for node in $nodes; do
+            if [[ ! "$node" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+              echo "::error::$file names a node that is not a safe task name: $node"
+              exit 1
+            fi
+          done
+          echo "nodes=$(printf '%s\n' $nodes | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          if [[ "$skip" == true ]]; then
+            echo "::notice::$SELECTED names no Minecraft version: no test leg runs for it"
+          fi
+          echo "Nodes: $nodes"
+
+          meta=.github/metadata.json
+          jdk=17
+          checktask=checkModule
+          if [[ -f "$meta" ]]; then
+            jdk="$(jq -r '.build.jdk // 17' "$meta")"
+            checktask="$(jq -r '.build.checkTask // "checkModule"' "$meta")"
+          fi
+          echo "jdk=$jdk" >> "$GITHUB_OUTPUT"
+          echo "checktask=$checktask" >> "$GITHUB_OUTPUT"
+          echo "Building with JDK $jdk, module check '$checktask'"
+
+  module:
+    name: Formatting + plugin
+    needs: plan
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'versions.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Formatting and the plugin's own tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gradle_with_retries() {
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          gradle_with_retries ${{ needs.plan.outputs.checktask }} --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+  test:
+    name: test (${{ matrix.node }})
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.nodes) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up the legacy JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK home
+        run: echo "JDK8_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Keep the JDK 17 home
+        run: echo "JDK17_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the JDKs with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s,%s,%s\n' \
+            "$JDK8_HOME" "$JDK17_HOME" "$JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Install the display and the software GL stack
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb libgl1-mesa-dri libglx-mesa0 libgl1 libglu1-mesa \
+            mesa-utils x11-xserver-utils
+
+      - name: Run the repository's setup steps
+        uses: kirjorjos/ci/mc-mods-stonecutter/setup@mc-mods-stonecutter/v1
+
+      - name: Use the base branch's baselines
+        if: inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          BASE="${{ inputs.compare_baselines }}"
+          git fetch --no-tags origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
+          base=$(git rev-parse "origin/$BASE")
+          roots=(tests/baselines)
+          while IFS= read -r dir; do
+            roots+=("versions/tests/$dir/baselines")
+          done < <(git ls-tree -d --name-only "$base" -- versions/tests/ 2>/dev/null | sed 's|versions/tests/||')
+          for root in "${roots[@]}"; do
+            rm -rf "$root"
+            if git cat-file -e "$base:$root" 2>/dev/null; then
+              git checkout "$base" -- "$root"
+            fi
+          done
+          echo "Comparing screenshots against $BASE ($base): ${roots[*]}"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-node-${{ matrix.node }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'versions.json', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ matrix.node }}-
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Work out this node's tasks
+        id: names
+        run: |
+          set -euo pipefail
+          node='${{ matrix.node }}'
+          echo "all=test-$node" >> "$GITHUB_OUTPUT"
+          echo "shots=run-$node-shots" >> "$GITHUB_OUTPUT"
+
+      - name: Build + run this node's suites
+        id: build
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gradle_with_retries() {
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          REPORT=""
+          MANIFEST=""
+          if [[ -n "${{ inputs.compare_baselines }}" ]]; then
+            REPORT="-Pminecheck.screenshots.report=true"
+            MANIFEST="-Pminecheck.screenshots.manifest=build/minecheck/shots-report/${{ matrix.node }}.jsonl"
+          fi
+          gradle_with_retries ${{ steps.names.outputs.all }} $REPORT $MANIFEST --continue --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Save the first pass's captures
+        if: always() && inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          src="versions/${{ matrix.node }}/run/client/screenshots"
+          [[ -d "$src" ]] || exit 0
+          mkdir -p "$RUNNER_TEMP/shots-first/${{ matrix.node }}"
+          cp -a "$src/." "$RUNNER_TEMP/shots-first/${{ matrix.node }}/"
+
+      - name: List the baselines this node disagrees with
+        id: changed
+        if: always() && inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changed-baselines"
+          manifest="build/minecheck/shots-report/${{ matrix.node }}.jsonl"
+          {
+            if [[ -f "$manifest" ]]; then jq -r '.path' "$manifest"; fi
+            git status --porcelain -- \
+              ':(glob)tests/baselines/**' ':(glob)versions/tests/*/baselines/**' \
+              | awk '$1 != "D" {print $NF}' \
+              || true
+          } | sed '/^$/d' | sort -u > "$RUNNER_TEMP/changed-baselines/changed.txt"
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          fi
+          if [[ -s "$RUNNER_TEMP/changed-baselines/changed.txt" ]]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "Every capture for ${{ matrix.node }} already matches - nothing to rerun."
+          fi
+          echo "Changed baselines:"
+          cat "$RUNNER_TEMP/changed-baselines/changed.txt"
+
+      - name: Rerun the divergent captures and require the same bytes
+        if: steps.changed.outputs.any == 'true'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gradle_with_retries() {
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          gradle_with_retries ${{ steps.names.outputs.shots }} --continue --no-daemon --console=plain \
+            -Pminecheck.screenshots.compareDir="$RUNNER_TEMP/shots-first" \
+            -Pminecheck.screenshots.only="$RUNNER_TEMP/changed-baselines/changed.txt" \
+            -Pminecheck.screenshots.manifest="$RUNNER_TEMP/changed-baselines/manifest.jsonl" \
+            -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Boot this node's packaged jar
+        timeout-minutes: 45
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          gradle_with_retries() {
+            set -o pipefail
+            local log="${RUNNER_TEMP:-/tmp}/gradle-attempt.log" attempt=1 delay=15
+            while :; do
+              if ./gradlew "$@" 2>&1 | tee "$log"; then
+                return 0
+              fi
+              if ! awk '
+                /^\* What went wrong:/ { section = 1; next }
+                section && /^\* / { section = 0 }
+                section && /was not found in any of the following sources|Could not (resolve|GET|HEAD|download|fetch|install)|Read timed out|Connection (reset|refused)|UnknownHostException|Temporary failure in name resolution|Received status code (408|429|5[0-9][0-9])|Timeout waiting to lock|Premature end of Content-Length/ { found = 1 }
+                END { exit !found }
+              ' "$log"; then
+                return 1
+              fi
+              echo "::warning::a plugin or a dependency could not be fetched (attempt $attempt); retrying in ${delay}s"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              if (( delay < 120 )); then delay=$((delay * 2)); else delay=120; fi
+            done
+          }
+          set -euo pipefail
+          if ! ./gradlew -q tasks --all --console=plain 2> /dev/null | grep -qw bootPackagedJars; then
+            echo "This tree ships no packaged-jar boot check; nothing to boot."
+            exit 0
+          fi
+          sed -i "s|^stonecutter active \".*\"|stonecutter active \"${{ matrix.node }}\"|" stonecutter.gradle.kts
+          loader='${{ matrix.node }}'
+          loader="${loader##*-}"
+          gradle_with_retries bootPackagedJars -Pboot.only="$loader" --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+      - name: Upload this node's captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.node }}
+          path: |
+            versions/${{ matrix.node }}/run/client/screenshots/**/*.png
+            versions/${{ matrix.node }}/run/client/screenshots/profile.json
+            tests/baselines/**/*.png
+            tests/baselines/**/profile.json
+            versions/tests/**/baselines/**
+            versions/${{ matrix.node }}/run/client/logs/**
+            versions/${{ matrix.node }}/run/server/logs/**
+            versions/${{ matrix.node }}/run/client/config/minecheck/run-result.json
+            build/reports/**
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the changed baseline list
+        if: always() && inputs.compare_baselines != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: changed-baselines-${{ matrix.node }}
+          path: |
+            ${{ runner.temp }}/changed-baselines/changed.txt
+            ${{ runner.temp }}/changed-baselines/manifest.jsonl
+          retention-days: 1
+
+  collect:
+    name: Collect
+    needs: test
+    if: always() && inputs.compare_baselines != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download the per-node lists
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: changed-baselines-*
+          path: ${{ runner.temp }}/changed
+
+      - name: Merge them into one list
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changed-baselines"
+          if compgen -G "$RUNNER_TEMP/changed/*" >/dev/null; then
+            find "$RUNNER_TEMP/changed" -name changed.txt -print0 \
+              | xargs -0 -r cat | sed '/^$/d' | sort -u \
+              > "$RUNNER_TEMP/changed-baselines/changed.txt"
+            : > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+            for dir in "$RUNNER_TEMP"/changed/changed-baselines-*; do
+              [[ -f "$dir/manifest.jsonl" ]] || continue
+              node="$(basename "$dir")"
+              node="${node#changed-baselines-}"
+              jq -c --arg node "$node" '. + {node: $node}' "$dir/manifest.jsonl" \
+                >> "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+            done
+          else
+            : > "$RUNNER_TEMP/changed-baselines/changed.txt"
+            : > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          fi
+          cat "$RUNNER_TEMP/changed-baselines/changed.txt"
+
+      - name: Upload the changed baseline list
+        uses: actions/upload-artifact@v4
+        with:
+          name: changed-baselines
+          path: |
+            ${{ runner.temp }}/changed-baselines/changed.txt
+            ${{ runner.temp }}/changed-baselines/manifest.jsonl
+          retention-days: 1
+          if-no-files-found: ignore
+
+  tests:
+    name: Tests
+    needs: [plan, module, test]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require every node and the module job
+        run: |
+          set -euo pipefail
+          echo "plan=${{ needs.plan.result }} module=${{ needs.module.result }} test=${{ needs.test.result }} skip=${{ needs.plan.outputs.skip }}"
+          [[ "${{ needs.plan.result }}" == "success" ]] || { echo "::error::the node plan failed"; exit 1; }
+          [[ "${{ needs.module.result }}" == "success" ]] || { echo "::error::formatting or the plugin tests failed"; exit 1; }
+          if [[ "${{ needs.test.result }}" == "success" ]]; then
+            echo "Every node passed."
+          elif [[ "${{ needs.test.result }}" == "skipped" && "${{ needs.plan.outputs.skip }}" == "true" ]]; then
+            echo "No Minecraft version is in scope: the formatting/plugin job is this run's gate."
+          else
+            echo "::error::a node failed (${{ needs.test.result }})"
+            exit 1
+          fi

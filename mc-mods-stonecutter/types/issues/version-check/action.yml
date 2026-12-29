@@ -1,0 +1,63 @@
+name: Issue version check
+description: >-
+  Checks the issue form's affected-version field against the versions listed in the repository's
+  `versions.json`, applies the `versions/<mc>` labels, and closes an issue that names versions the
+  tree cannot work on. `all` means every version with a node and is expanded to that list before
+  labelling. The `unaddressed` tag is applied when the issue opens, so it means "CI has not said
+  anything yet".
+inputs:
+  repo:
+    description: Repository the issue lives in, owner/name
+    required: true
+  issue-number:
+    description: Issue number to validate
+    required: true
+  field:
+    description: Heading of the form field holding the version list
+    required: false
+    default: Affected Minecraft versions
+  versions:
+    description: >-
+      Comma-separated supported versions. Leave empty to read them from the tree's `versions.json`,
+      which is the default: the node list cannot claim a version the repository does not build.
+    required: false
+    default: ""
+  no-test-versions:
+    description: >-
+      Comma-separated values the field may use that are not Minecraft versions, such as `docs`, for
+      a change that touches no version. They need no branch and get no `versions/<mc>` label. Empty
+      means only real versions are accepted.
+    required: false
+    default: "docs,metadata"
+  event-action:
+    description: >-
+      The event action (opened, reopened, edited). Only `opened` adds the unaddressed tag; leave
+      empty when the caller is not an issue event.
+    required: false
+    default: ""
+  label-on-open:
+    description: Label applied on `opened`, removed in the same step as any comment. Empty disables it.
+    required: false
+    default: unaddressed
+outputs:
+  versions:
+    description: Space-separated versions the issue was labelled with
+    value: ${{ steps.check.outputs.versions }}
+  closed:
+    description: "`true` when the issue was closed by the check"
+    value: ${{ steps.check.outputs.closed }}
+runs:
+  using: composite
+  steps:
+    - name: Validate the affected-version field
+      id: check
+      shell: bash
+      env:
+        REPO: ${{ inputs.repo }}
+        ISSUE_NUMBER: ${{ inputs.issue-number }}
+        FIELD: ${{ inputs.field }}
+        VERSIONS: ${{ inputs.versions }}
+        NO_TEST_VERSIONS: ${{ inputs.no-test-versions }}
+        EVENT_ACTION: ${{ inputs.event-action }}
+        LABEL_ON_OPEN: ${{ inputs.label-on-open }}
+      run: bash "${{ github.action_path }}/version-check.sh"

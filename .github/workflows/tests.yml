@@ -1,0 +1,93 @@
+name: Repo checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  template-sets:
+    name: Template sets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Compare every consumer's installed templates with the recorded set
+        run: |
+          set -euo pipefail
+          for product in appimages mc-mods-stonecutter; do
+            bash "$product/tests/template-sets.sh"
+          done
+
+      - name: Exercise the sync's write loop against a stub gh
+        run: |
+          set -euo pipefail
+          for product in appimages mc-mods-stonecutter; do
+            bash "$product/tests/sync-loop.sh"
+          done
+
+      - name: Put the version back when a release prepare fails
+        run: |
+          set -euo pipefail
+          for product in mc-mods-stonecutter; do
+            bash "$product/tests/release-rollback.sh"
+          done
+
+      - name: Read a pull request's versions and turn them into nodes
+        run: |
+          set -euo pipefail
+          bash mc-mods-stonecutter/tests/pr-scope.sh
+          bash mc-mods-stonecutter/tests/matrix-scope.sh
+
+      - name: Validate an issue's affected versions
+        run: |
+          set -euo pipefail
+          for product in mc-mods-stonecutter; do
+            bash "$product/tests/issue-versions.sh"
+          done
+
+      - name: Put an issue on the label its branch and merge give it
+        run: bash mc-mods-stonecutter/tests/issue-labels.sh
+
+      - name: Decide a suite sweep's nodes and tasks
+        run: bash mc-mods-stonecutter/tests/node-suites-plan.sh
+
+      - name: Stage every baseline root a sync writes
+        run: bash mc-mods-stonecutter/tests/screenshot-sync-roots.sh
+
+      - name: Re-derive the captures when the run's manifest is gone
+        run: bash mc-mods-stonecutter/tests/screenshot-rederive.sh
+
+      - name: Wait for the promotion's checks before the release merges
+        run: bash mc-mods-stonecutter/tests/release-promotion.sh
+
+      - name: Clear the pending release notes after the release publishes
+        run: bash mc-mods-stonecutter/tests/release-changelog.sh
+
+      - name: Clean up a failed release to a resumable state
+        run: bash mc-mods-stonecutter/tests/release-cleanup.sh
+
+      - name: Derive the bump from the issues, and require their labels
+        run: |
+          set -euo pipefail
+          bash mc-mods-stonecutter/tests/release-bump.sh
+          bash mc-mods-stonecutter/tests/pr-labels.sh
+          bash mc-mods-stonecutter/tests/pr-changelog.sh
+
+      - name: Free a superseded slot, and retry a Gradle run
+        run: |-
+          set -euo pipefail
+          bash mc-mods-stonecutter/tests/slot-supersede.sh
+          bash mc-mods-stonecutter/tests/gradle-retries.sh
+
+      - name: Match every reported check name a ruleset can require
+        run: bash .github/tests/ruleset-contexts.sh

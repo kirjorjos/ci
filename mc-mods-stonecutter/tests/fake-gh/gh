@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+state=${FAKE_GH_DIR:?FAKE_GH_DIR is not set}
+log_file="$state/log.jsonl"
+
+if (( $# == 0 )); then
+  echo "fake gh: no arguments" >&2
+  exit 1
+fi
+mode=$1
+shift
+
+record() {
+  printf '%s\n' "$1" >>"$log_file"
+}
+
+emit() {
+  local json=$1 filter=${2:-}
+  if [[ -z $filter ]]; then
+    printf '%s' "$json"
+  else
+    printf '%s' "$json" | jq -r "$filter"
+  fi
+}
+
+blob_sha() {
+  git hash-object --stdin
+}
+
+if [[ $mode == label ]]; then
+  record "$(jq -n -c --args '$ARGS.positional | {op: "label", argv: .}' -- "$@")"
+  exit 0
+fi
+
+if [[ $mode != api ]]; then
+  echo "fake gh: unsupported command '$mode'" >&2
+  exit 1
+fi
+
+method=GET
+filter=""
+path=""
+body_file=""
+declare -A fields=()
+while (( $# > 0 )); do
+  arg=$1
+  case $arg in
+    --jq)
+      filter=${2-}
+      shift 2
+      ;;
+    -X | --method)
+      method=$(tr '[:lower:]' '[:upper:]' <<<"${2-}")
+      shift 2
+      ;;
+    --input)
+      body_file=${2-}
+      shift 2
+      ;;
+    -f)
+      key=${2%%=*}
+      value=${2#*=}
+      fields[$key]=$value
+      shift 2
+      ;;
+    --paginate | -*) shift ;;
+    *)
+      if [[ -z $path ]]; then
+        path=$arg
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -z $path ]]; then
+  echo "fake gh: no API path" >&2
+  exit 1
+fi
+
+if [[ $method == POST && $path == */git/blobs ]]; then
+  content_sha=$(jq -j '.content' "$body_file" | blob_sha)
+  record "$(jq -n -c --arg sha "$content_sha" '{op: "blob", sha: $sha}')"
+  emit "$(jq -n -c --arg sha "$content_sha" '{sha: $sha}')" "$filter"
+  exit 0
+fi
+
+if [[ $method == POST && $path == */git/trees ]]; then
+  record "$(jq -c --arg op tree '{op: $op, body: .}' "$body_file")"
+  emit '{"sha":"tree-new"}' "$filter"
+  exit 0
+fi
+
+if [[ $method == POST && $path == */git/commits ]]; then
+  record "$(jq -c --arg op commit '{op: $op, body: .}' "$body_file")"
+  emit '{"sha":"commit-new"}' "$filter"
+  exit 0
+fi
+
+if [[ $method == PATCH && $path == */git/refs/heads/* ]]; then
+  branch=${path#*/git/refs/heads/}
+  sha=${fields[sha]:-}
+  record "$(jq -n -c --arg branch "$branch" --arg sha "$sha" '{op: "ref", branch: $branch, sha: $sha}')"
+  emit "$(jq -n -c --arg sha "$sha" '{object: {sha: $sha}}')" "$filter"
+  exit 0
+fi
+
+if [[ $method == GET && $path == */contents/* ]]; then
+  rest=${path#*/contents/}
+  rel=${rest%%\?ref=*}
+  branch=${rest#*\?ref=}
+  file="$state/branches/$branch/$rel"
+  if [[ -f $file ]]; then
+    sha=$(blob_sha <"$file")
+    emit "$(jq -n -c --arg sha "$sha" '{sha: $sha}')" "$filter"
+    exit 0
+  fi
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+fi
+
+if [[ $method == GET && $path == */git/ref/heads/* ]]; then
+  branch=${path#*/git/ref/heads/}
+  emit "$(jq -n -c --arg sha "base-$branch" '{object: {sha: $sha}}')" "$filter"
+  exit 0
+fi
+
+if [[ $method == GET && $path == */git/commits/* ]]; then
+  sha=${path#*/git/commits/}
+  emit "$(jq -n -c --arg sha "tree-of-$sha" '{tree: {sha: $sha}}')" "$filter"
+  exit 0
+fi
+
+if [[ $method == GET && $path == */branches ]]; then
+  names=$(cat "$state/branch-names")
+  emit "$(jq -n -c --arg names "$names" '$names | split(" ") | map(select(length > 0)) | map({name: .})')" "$filter"
+  exit 0
+fi
+
+if [[ $method == GET && $path =~ ^repos/[^/]+/[^/]+$ ]]; then
+  emit "$(jq -n -c --arg branch "${FAKE_DEFAULT_BRANCH:?}" '{default_branch: $branch}')" "$filter"
+  exit 0
+fi
+
+echo "fake gh: nothing handles $method $path" >&2
+exit 1

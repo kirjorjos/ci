@@ -1,0 +1,110 @@
+name: Dispatch checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  resolve:
+    name: Resolve check types
+    runs-on: ubuntu-latest
+    outputs:
+      types: ${{ steps.registry.outputs.types }}
+    steps:
+      - name: Read this repository's registry entry
+        id: registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "pull_request" && "$BASE_REF" == */main ]]; then
+            echo "::notice::$BASE_REF is a promotion target; its tests ran on the version line"
+            echo "types=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          content=""
+          for product in appimages mc-mods-stonecutter; do
+            content+=$(gh api "repos/kirjorjos/ci/contents/$product/consumers.jsonl" \
+              --jq .content | tr -d '\n' | base64 -d)$'\n'
+          done
+          entry=$(jq -c --arg repo "$REPO" 'select(.repo == $repo)' <<<"$content")
+          if [[ -z "$entry" ]]; then
+            echo "::notice::$REPO is not registered in kirjorjos/ci; no shared checks run"
+            echo "types=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          types=$(jq -c '.types // []' <<<"$entry")
+          echo "types=$types" >> "$GITHUB_OUTPUT"
+          echo "$REPO runs: $types"
+
+  screenshots:
+    name: Screenshots
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'screenshots')
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: kirjorjos/ci/.github/workflows/type-screenshots.yml@mc-mods-stonecutter/v1
+
+  lifecycle:
+    name: Lifecycle
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'lifecycle')
+    permissions:
+      contents: read
+      packages: read
+    uses: kirjorjos/ci/.github/workflows/type-lifecycle.yml@mc-mods-stonecutter/v1
+
+  build:
+    name: Build
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'build')
+    permissions:
+      contents: read
+      packages: read
+    uses: kirjorjos/ci/.github/workflows/type-build.yml@mc-mods-stonecutter/v1
+
+  scripts:
+    name: Scripts
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'scripts')
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: kirjorjos/ci/.github/workflows/type-scripts.yml@mc-mods-stonecutter/v1
+
+  issues:
+    name: Issues
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'issues')
+    permissions:
+      contents: read
+      issues: write
+    uses: kirjorjos/ci/.github/workflows/type-issues.yml@mc-mods-stonecutter/v1
+
+  issue-labels:
+    name: Issue labels
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'issue-labels')
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: kirjorjos/ci/.github/workflows/type-issue-labels.yml@mc-mods-stonecutter/v1
+
+  rules:
+    name: Rules
+    needs: resolve
+    if: contains(fromJSON(needs.resolve.outputs.types), 'rules')
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    uses: kirjorjos/ci/.github/workflows/type-rules.yml@mc-mods-stonecutter/v1

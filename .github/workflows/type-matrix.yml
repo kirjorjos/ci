@@ -1,0 +1,409 @@
+name: Matrix
+
+on:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: Git ref to check out. Empty means the branch the run is on.
+        required: false
+        type: string
+        default: ''
+      compare_baselines:
+        description: Branch whose tests/baselines/ to compare screenshots against. Empty means the checked-out ref.
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-22.04
+    outputs:
+      loaders: ${{ steps.read.outputs.loaders }}
+      jdk: ${{ steps.read.outputs.jdk }}
+      checktask: ${{ steps.read.outputs.checktask }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Read the loader list
+        id: read
+        run: |
+          set -euo pipefail
+          file=.github/metadata.json
+          if [[ ! -f "$file" ]]; then
+            echo "::error::$file is missing; it names this repository's loaders"
+            exit 1
+          fi
+          if ! ids="$(jq -c '.loaders' "$file" 2>/dev/null)"; then
+            echo "::error::$file is not valid JSON"
+            exit 1
+          fi
+          if [[ "$ids" == "[]" ]]; then
+            echo "::error::$file lists no loaders"
+            exit 1
+          fi
+          if [[ -n "$(jq -r '.[] | select(type != "string")' <<<"$ids")" ]]; then
+            echo "::error::every loader entry needs a string \"id\""
+            exit 1
+          fi
+          if [[ -n "$(jq -r '.[] | select(test("^[a-z0-9][a-z0-9-]*$") | not)' <<<"$ids")" ]]; then
+            echo "::error::loader ids must match [a-z0-9][a-z0-9-]*"
+            exit 1
+          fi
+          if [[ "$(jq 'length' <<<"$ids")" != "$(jq 'unique | length' <<<"$ids")" ]]; then
+            echo "::error::$file lists a loader twice"
+            exit 1
+          fi
+          echo "loaders=$ids" >> "$GITHUB_OUTPUT"
+          echo "Loaders: $ids"
+
+          jdk="$(jq -r '.build.jdk // 17' "$file")"
+          checktask="$(jq -r '.build.checkTask // "checkModule"' "$file")"
+          echo "jdk=$jdk" >> "$GITHUB_OUTPUT"
+          echo "checktask=$checktask" >> "$GITHUB_OUTPUT"
+          echo "Building with JDK $jdk, module check '$checktask'"
+
+  module:
+    name: Formatting + plugin
+    needs: plan
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: |
+          set -euo pipefail
+          echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Formatting and the plugin's own tests
+        run: |
+          set -euo pipefail
+          ./gradlew ${{ needs.plan.outputs.checktask }} --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+  test:
+    name: test (${{ matrix.loader }})
+    needs: plan
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        loader: ${{ fromJSON(needs.plan.outputs.loaders) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: |
+          set -euo pipefail
+          echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Install xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: Run the repository's setup steps
+        uses: kirjorjos/ci/mc-mods-stonecutter/setup@mc-mods-stonecutter/v1
+
+      - name: Use the base branch's baselines
+        if: inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          BASE="${{ inputs.compare_baselines }}"
+          git fetch --no-tags origin "refs/heads/$BASE:refs/remotes/origin/$BASE"
+          base=$(git rev-parse "origin/$BASE")
+          rm -rf tests/baselines
+          if git cat-file -e "$base:tests/baselines" 2>/dev/null; then
+            git checkout "$base" -- tests/baselines
+          fi
+          echo "Comparing screenshots against $BASE ($base)"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ matrix.loader }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-${{ matrix.loader }}-
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Work out this loader's tasks
+        id: names
+        run: |
+          set -euo pipefail
+          loader='${{ matrix.loader }}'
+          cap="$(printf '%s' "${loader:0:1}" | tr '[:lower:]' '[:upper:]')"
+          echo "all=test${cap}${loader:1}All" >> "$GITHUB_OUTPUT"
+          echo "shots=test${cap}${loader:1}Shots" >> "$GITHUB_OUTPUT"
+
+      - name: Build + run tests
+        id: build
+        run: |
+          set -euo pipefail
+          REPORT=""
+          MANIFEST=""
+          if [[ -n "${{ inputs.compare_baselines }}" ]]; then
+            REPORT="-Pminecheck.screenshots.report=true"
+            MANIFEST="-Pminecheck.screenshots.manifest=build/minecheck/shots-report/${{ matrix.loader }}.jsonl"
+          fi
+          ./gradlew ${{ steps.names.outputs.all }} $REPORT $MANIFEST --continue --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+        timeout-minutes: 120
+
+      - name: Save the first pass's captures
+        if: always() && inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          src="src/${{ matrix.loader }}/mod/run/client/screenshots"
+          [[ -d "$src" ]] || exit 0
+          mkdir -p "$RUNNER_TEMP/shots-first/${{ matrix.loader }}"
+          cp -a "$src/." "$RUNNER_TEMP/shots-first/${{ matrix.loader }}/"
+
+      - name: List the baselines this loader disagrees with
+        id: changed
+        if: always() && inputs.compare_baselines != ''
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changed-baselines"
+          manifest="build/minecheck/shots-report/${{ matrix.loader }}.jsonl"
+          {
+            if [[ -f "$manifest" ]]; then jq -r '.path' "$manifest"; fi
+            git status --porcelain -- "tests/baselines/${{ matrix.loader }}" \
+              | awk '$1 != "D" {print $NF}' \
+              || true
+          } | sed '/^$/d' | sort -u > "$RUNNER_TEMP/changed-baselines/changed.txt"
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          fi
+          if [[ -s "$RUNNER_TEMP/changed-baselines/changed.txt" ]]; then
+            echo "any=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any=false" >> "$GITHUB_OUTPUT"
+            echo "Every capture for ${{ matrix.loader }} already matches - nothing to rerun."
+          fi
+          echo "Changed baselines:"
+          cat "$RUNNER_TEMP/changed-baselines/changed.txt"
+
+      - name: Rerun the divergent captures and require the same bytes
+        if: steps.changed.outputs.any == 'true'
+        run: |
+          set -euo pipefail
+          ./gradlew ${{ steps.names.outputs.shots }} --continue --no-daemon --console=plain \
+            -Pminecheck.screenshots.compareDir="$RUNNER_TEMP/shots-first" \
+            -Pminecheck.screenshots.only="$RUNNER_TEMP/changed-baselines/changed.txt" \
+            -Pminecheck.screenshots.manifest="$RUNNER_TEMP/changed-baselines/manifest.jsonl" \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+        timeout-minutes: 90
+
+      - name: Upload this loader's captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ matrix.loader }}
+          path: |
+            src/${{ matrix.loader }}/mod/run/client/screenshots/**/*.png
+            src/${{ matrix.loader }}/mod/run/client/screenshots/profile.json
+            tests/baselines/${{ matrix.loader }}/**/*.png
+            tests/baselines/${{ matrix.loader }}/profile.json
+            tests/local-baselines/${{ matrix.loader }}/**/*.png
+            src/${{ matrix.loader }}/mod/run/client/config/minecheck/run-result.json
+            src/${{ matrix.loader }}/mod/run/client/logs/latest.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the changed baseline list
+        if: always() && inputs.compare_baselines != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: changed-baselines-${{ matrix.loader }}
+          path: |
+            ${{ runner.temp }}/changed-baselines/changed.txt
+            ${{ runner.temp }}/changed-baselines/manifest.jsonl
+          retention-days: 1
+          if-no-files-found: ignore
+
+  boot:
+    name: Boot the packaged jars
+    needs: plan
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          allow-unsafe-pr-checkout: ${{ inputs.checkout_ref != '' }}
+
+      - name: Set up the legacy build JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "8"
+
+      - name: Keep the legacy JDK's home
+        run: |
+          set -euo pipefail
+          echo "LEGACY_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Set up JDK ${{ needs.plan.outputs.jdk }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.jdk }}
+
+      - name: Register the legacy JDK with Gradle
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle"
+          printf 'org.gradle.java.installations.paths=%s\n' "$LEGACY_JAVA_HOME" >> "$HOME/.gradle/gradle.properties"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/build-cache-1
+            ~/.gradle/caches/jars-*
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-deps-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'settings.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-
+
+      - name: Boot every packaged loader jar
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          if ! ./gradlew -q tasks --all --console=plain 2> /dev/null | grep -qw bootPackagedJars; then
+            echo "This line ships no packaged-jar boot check; nothing to boot."
+            exit 0
+          fi
+          ./gradlew bootPackagedJars --no-daemon --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx2g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.worker.jvmargs="-Xmx2g"
+
+  collect:
+    name: Collect
+    needs: test
+    if: always() && inputs.compare_baselines != ''
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download the per-loader lists
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: changed-baselines-*
+          path: ${{ runner.temp }}/changed
+
+      - name: Merge them into one list
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/changed-baselines"
+          if compgen -G "$RUNNER_TEMP/changed/*" >/dev/null; then
+            find "$RUNNER_TEMP/changed" -name changed.txt -print0 \
+              | xargs -0 -r cat | sed '/^$/d' | sort -u \
+              > "$RUNNER_TEMP/changed-baselines/changed.txt"
+            find "$RUNNER_TEMP/changed" -name manifest.jsonl -print0 \
+              | xargs -0 -r cat > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          else
+            : > "$RUNNER_TEMP/changed-baselines/changed.txt"
+            : > "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+          fi
+          echo "Changed baselines:"
+          cat "$RUNNER_TEMP/changed-baselines/changed.txt"
+          echo "Mismatch manifest:"
+          cat "$RUNNER_TEMP/changed-baselines/manifest.jsonl"
+
+      - name: Upload the changed baseline list
+        uses: actions/upload-artifact@v4
+        with:
+          name: changed-baselines
+          path: |
+            ${{ runner.temp }}/changed-baselines/changed.txt
+            ${{ runner.temp }}/changed-baselines/manifest.jsonl
+          retention-days: 1
+          if-no-files-found: ignore
+
+  tests:
+    name: Tests
+    needs: [plan, module, test, boot]
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require every loader and the module job
+        run: |
+          set -euo pipefail
+          echo "plan=${{ needs.plan.result }} module=${{ needs.module.result }} test=${{ needs.test.result }} boot=${{ needs.boot.result }}"
+          [[ "${{ needs.plan.result }}" == "success" ]] || { echo "::error::the loader plan failed"; exit 1; }
+          [[ "${{ needs.module.result }}" == "success" ]] || { echo "::error::formatting or the plugin tests failed"; exit 1; }
+          [[ "${{ needs.test.result }}" == "success" ]] || { echo "::error::a loader failed"; exit 1; }
+          [[ "${{ needs.boot.result }}" == "success" ]] || { echo "::error::a packaged jar did not boot in an installed instance"; exit 1; }
+          echo "Every loader passed."

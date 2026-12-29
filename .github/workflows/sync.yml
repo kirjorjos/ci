@@ -1,0 +1,74 @@
+name: Sync shared files
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "appimages/**"
+      - "mc-mods-stonecutter/**"
+      - ".github/workflows/sync.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync every consumer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Mint the app token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-workflows: write
+          permission-issues: write
+
+      - name: Assert the app can write to every consumer
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          INSTALLATION: ${{ steps.app.outputs.installation-id }}
+        run: |
+          echo "app=$APP_SLUG installation=$INSTALLATION"
+          set -uo pipefail
+          failed=0
+          for list in appimages/consumers.jsonl mc-mods-stonecutter/consumers.jsonl; do
+            while IFS= read -r line; do
+              if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
+              if ! repo=$(jq -er '.repo' <<<"$line"); then continue; fi
+              if ! out=$(gh api -X POST "repos/$repo/git/blobs" -f encoding=utf-8 \
+                -f content="probe" --jq .sha 2>&1); then
+                echo "::error::$repo: the app cannot write (contents: write is not granted to the installation): $out"
+                failed=1
+                continue
+              fi
+              echo "$repo: writable (probe blob ${out:0:7})"
+            done < "$list"
+          done
+          exit "$failed"
+
+      - name: Sync
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          failed=0
+          for product in appimages mc-mods-stonecutter; do
+            echo "::group::$product"
+            bash "$product/scripts/sync.sh" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"

@@ -1,0 +1,79 @@
+name: Issue labels
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  branch:
+    name: Branch carries an issue
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref_name, 'development-issue-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take unaddressed off the issues the branch names
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: branch
+          branch: ${{ github.ref_name }}
+
+  opened:
+    name: Pull request names an issue
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'development' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take unaddressed off the issues the pull request names
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: branch
+          branch: ${{ github.event.pull_request.head.ref }}
+          pr-body: ${{ github.event.pull_request.body }}
+
+  closed:
+    name: Issue closed
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Take unaddressed off the issue that closed
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: closed
+          issue-number: ${{ github.event.issue.number }}
+
+  merged:
+    name: Pull request merged into development
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'development'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark the issues the pull request closes as fixed on development
+        uses: kirjorjos/ci/mc-mods-stonecutter/types/issue-labels@mc-mods-stonecutter/v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          repo: ${{ github.repository }}
+          mode: merged
+          branch: ${{ github.event.pull_request.head.ref }}
+          pr-body: ${{ github.event.pull_request.body }}

@@ -1,0 +1,11 @@
+name: Repository setup
+description: >-
+  Runs the commands a consumer lists under `.setup` in its `.github/metadata.json`. A runner image
+  carries the toolchain all consumers share; a package one version line needs to boot its own game
+  is declared by that line instead of being installed for everyone.
+runs:
+  using: composite
+  steps:
+    - name: Run the declared setup steps
+      shell: bash
+      run: bash "${{ github.action_path }}/run.sh"
