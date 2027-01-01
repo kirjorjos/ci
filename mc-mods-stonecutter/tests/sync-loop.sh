@@ -22,10 +22,11 @@ cat >"$product/templates.jsonl" <<'JSONL'
 JSONL
 printf '%s\n' '{"name":"ci","color":"ededed","description":"shared"}' >"$product/labels.jsonl"
 
-cat >"$product/consumers.jsonl" <<'JSONL'
-{"repo":"acme/widget","types":["alpha"],"remove":["old.yml"],"labels":true}
-JSONL
+printf '%s\n' '["acme/widget"]' >"$product/consumers.json"
 
+mkdir -p "$state/branches/development/.github" "$state/branches/main/.github"
+printf '{"types":["alpha"]}\n' >"$state/branches/development/.github/metadata.json"
+printf '{"types":["alpha"]}\n' >"$state/branches/main/.github/metadata.json"
 printf 'shared doc\n' >"$state/branches/development/a.md"
 printf 'stale\n' >"$state/branches/development/old.yml"
 printf 'development\nmain\n' >"$state/branch-names"
@@ -76,7 +77,6 @@ if (( tree_count != 2 )); then
   problems+=("$tree_count trees written, expected 2 (one per branch)")
 else
   default_tree=$(jq -n -c --arg alpha "$alpha_sha" '[
-    {path: "old.yml", sha: null},
     {path: "type1.yml", sha: $alpha}
   ] | sort_by(.path)')
   bare_tree=$(jq -n -c --arg shared "$shared_sha" --arg alpha "$alpha_sha" '[
@@ -91,7 +91,7 @@ else
     [[ $normalized == "$default_tree" ]] && found_default=1
     [[ $normalized == "$bare_tree" ]] && found_bare=1
   done < <(jq -c 'select(.op == "tree") | .body.tree' <<<"$log")
-  (( found_default )) || problems+=("no tree deletes old.yml and adds type1.yml == $default_tree")
+  (( found_default )) || problems+=("no tree adds type1.yml == $default_tree")
   (( found_bare )) || problems+=("no tree adds a.md + type1.yml == $bare_tree")
 fi
 
@@ -132,7 +132,7 @@ echo "write loop ok: $(jq -s '[.[] | select(.op == "blob")] | length' <<<"$log")
 for expected in \
   "skipping type2.yml (no beta type)" \
   "skipping old.yml (no type implies it)" \
-  "Wrote 2 file(s) to acme/widget@development" \
+  "Wrote 1 file(s) to acme/widget@development" \
   "Wrote 2 file(s) to acme/widget@main"
 do
   if ! grep -qF -- "$expected" <<<"$out"; then

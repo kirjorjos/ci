@@ -12,15 +12,17 @@ jobs:
     name: Resolve check types
     runs-on: ubuntu-latest
     outputs:
-      types: ${{ steps.registry.outputs.types }}
+      types: ${{ steps.metadata.outputs.types }}
     steps:
-      - name: Read this repository's registry entry
-        id: registry
+      - name: Read this repository's metadata
+        id: metadata
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
 
@@ -29,18 +31,21 @@ jobs:
             echo "types=[]" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          content=""
-          for product in appimages mc-mods-stonecutter; do
-            content+=$(gh api "repos/kirjorjos/ci/contents/$product/consumers.jsonl" \
-              --jq .content | tr -d '\n' | base64 -d)$'\n'
-          done
-          entry=$(jq -c --arg repo "$REPO" 'select(.repo == $repo)' <<<"$content")
-          if [[ -z "$entry" ]]; then
-            echo "::notice::$REPO is not registered in kirjorjos/ci; no shared checks run"
+          if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "pull_request_target" ]]; then
+            ref="${BASE_REF:-$DEFAULT_BRANCH}"
+          elif [[ "$EVENT_NAME" == "issues" || "$EVENT_NAME" == "issue_comment" ]]; then
+            ref="$DEFAULT_BRANCH"
+          else
+            ref="${REF_NAME:-$DEFAULT_BRANCH}"
+          fi
+          if ! encoded=$(gh api "repos/$REPO/contents/.github/metadata.json?ref=$ref" \
+            --jq .content 2>/dev/null); then
+            echo "::notice::$REPO has no .github/metadata.json at $ref; no shared checks run"
             echo "types=[]" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          types=$(jq -c '.types // []' <<<"$entry")
+          metadata=$(tr -d '\n' <<<"$encoded" | base64 -d)
+          types=$(jq -c '.types // [] | if type == "array" then . else error("types must be an array") end' <<<"$metadata")
           echo "types=$types" >> "$GITHUB_OUTPUT"
           echo "$REPO runs: $types"
 

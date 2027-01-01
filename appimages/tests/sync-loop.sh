@@ -22,10 +22,11 @@ cat >"$product/templates.jsonl" <<'JSONL'
 JSONL
 printf '%s\n' '{"name":"ci","color":"ededed","description":"shared"}' >"$product/labels.jsonl"
 
-cat >"$product/consumers.jsonl" <<'JSONL'
-{"repo":"acme/widget","types":["alpha"],"remove":["old.yml"],"labels":true}
-JSONL
+printf '%s\n' '["acme/widget"]' >"$product/consumers.json"
 
+mkdir -p "$state/branches/1.0/development/.github" "$state/branches/1.0/main/.github"
+printf '{"types":["alpha"]}\n' >"$state/branches/1.0/development/.github/metadata.json"
+printf '{"types":["alpha"]}\n' >"$state/branches/1.0/main/.github/metadata.json"
 printf 'shared doc\n' >"$state/branches/1.0/development/a.md"
 printf 'stale\n' >"$state/branches/1.0/main/old.yml"
 printf '1.0/development\n1.0/main\n' >"$state/branch-names"
@@ -76,8 +77,7 @@ else
   ]" '$entries | sort_by([.path, (.sha // "")])')
   default_tree=$(jq -n -c --argjson entries "[
     {\"path\": \"a.md\", \"sha\": \"$shared_sha\"},
-    {\"path\": \"type1.yml\", \"sha\": \"$alpha_sha\"},
-    {\"path\": \"old.yml\", \"sha\": null}
+    {\"path\": \"type1.yml\", \"sha\": \"$alpha_sha\"}
   ]" '$entries | sort_by([.path, (.sha // "")])')
   found_development=0
   found_default=0
@@ -88,7 +88,7 @@ else
     [[ $normalized == "$default_tree" ]] && found_default=1
   done < <(jq -c 'select(.op == "tree") | .body.tree' <<<"$log")
   (( found_development )) || problems+=("development tree has no entry set == type1.yml")
-  (( found_default )) || problems+=("no tree deletes old.yml and adds a.md + type1.yml")
+  (( found_default )) || problems+=("no tree adds a.md + type1.yml == $default_tree")
 fi
 
 commit_count=$(jq -s '[.[] | select(.op == "commit")] | length' <<<"$log")
@@ -129,7 +129,7 @@ for expected in \
   "skipping type2.yml (no beta type)" \
   "skipping old.yml (no type implies it)" \
   "Wrote 1 file(s) to acme/widget@1.0/development" \
-  "Wrote 3 file(s) to acme/widget@1.0/main"
+  "Wrote 2 file(s) to acme/widget@1.0/main"
 do
   if ! grep -qF -- "$expected" <<<"$out"; then
     echo "::error::missing from the sync's output: $expected"

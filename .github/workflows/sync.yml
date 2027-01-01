@@ -44,10 +44,14 @@ jobs:
           echo "app=$APP_SLUG installation=$INSTALLATION"
           set -uo pipefail
           failed=0
-          for list in appimages/consumers.jsonl mc-mods-stonecutter/consumers.jsonl; do
-            while IFS= read -r line; do
-              if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
-              if ! repo=$(jq -er '.repo' <<<"$line"); then continue; fi
+          for list in appimages/consumers.json mc-mods-stonecutter/consumers.json; do
+            if ! repos=$(jq -r 'if type == "array" and all(type == "string") then .[] else error("expected a JSON array of repo strings") end' "$list"); then
+              echo "::error::$list is not a JSON array of repo strings"
+              failed=1
+              continue
+            fi
+            while IFS= read -r repo; do
+              [[ -n "$repo" ]] || continue
               if ! out=$(gh api -X POST "repos/$repo/git/blobs" -f encoding=utf-8 \
                 -f content="probe" --jq .sha 2>&1); then
                 echo "::error::$repo: the app cannot write (contents: write is not granted to the installation): $out"
@@ -55,7 +59,7 @@ jobs:
                 continue
               fi
               echo "$repo: writable (probe blob ${out:0:7})"
-            done < "$list"
+            done <<<"$repos"
           done
           exit "$failed"
 

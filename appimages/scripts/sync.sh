@@ -8,9 +8,9 @@ name=$(basename "$product")
 source "$here/template-set.sh"
 
 : "${GH_TOKEN:?}" "${SOURCE_SHA:?}"
-registry="$product/consumers.jsonl"
+registry="$product/consumers.json"
 [[ -f "$registry" ]] || {
-  echo "::error::$name has no consumers.jsonl"
+  echo "::error::$name has no consumers.json"
   exit 1
 }
 
@@ -37,14 +37,24 @@ version_lines() {
 }
 
 sync_repo() {
-  local repo="$1" product="$2" skip="$3" wants_labels="$4" prune="$5" types="$6"
+  local repo="$1" product="$2"
   local branch base_sha base_tree entries changed=0 rel blob current payload tree commit ref i
-  local line name ok verdict reason template_types='{}'
+  local line name ok verdict reason template_types='{}' types encoded
   local -a branches=() paths=() blobs=()
 
   mapfile -t branches < <(version_lines "$repo")
   if (( ${#branches[@]} == 0 )); then
     echo "::error::$repo: no version line (no default branch?) to sync"
+    return 1
+  fi
+
+  if ! encoded=$(api "reading .github/metadata.json from ${branches[0]}" \
+    "repos/$repo/contents/.github/metadata.json?ref=${branches[0]}" --jq .content); then
+    return 1
+  fi
+  if ! types=$(tr -d '\n' <<<"$encoded" | base64 -d \
+    | jq -c '.types // [] | if type == "array" then . else error("types must be an array") end'); then
+    echo "::error::$repo: .github/metadata.json has no valid types array"
     return 1
   fi
 
@@ -72,7 +82,7 @@ sync_repo() {
 
     paths+=("$rel")
     blobs+=("$blob")
-  done < <(template_selection "$template_types" "$product/templates" "$skip" "$types")
+  done < <(template_selection "$template_types" "$product/templates" "$types")
 
   for branch in "${branches[@]}"; do
     base_sha=$(api "reading the tip of $branch" "repos/$repo/git/ref/heads/$branch" --jq .object.sha) || return 1
@@ -104,22 +114,6 @@ sync_repo() {
       changed=$((changed + 1))
     done
 
-    while IFS= read -r rel; do
-      [[ -n "$rel" ]] || continue
-      if ! current=$(gh api "repos/$repo/contents/$rel?ref=$branch" --jq .sha 2>&1); then
-        case "$current" in
-          *"Not Found"*) continue ;;
-          *)
-            echo "::error::$repo: reading $rel from $branch failed: $current"
-            return 1
-            ;;
-        esac
-      fi
-      entries=$(jq -c --arg path "$rel" \
-        '. + [{path: $path, mode: "100644", type: "blob", sha: null}]' <<<"$entries")
-      changed=$((changed + 1))
-      echo "removing $rel from $branch"
-    done < <(jq -r '.[]?' <<<"$prune")
 
     if (( changed == 0 )); then
       echo "$repo@$branch already matches this commit"
@@ -152,25 +146,23 @@ sync_repo() {
     echo "Wrote $changed file(s) to $repo@$branch as ${commit:0:7}"
   done
 
-  if [[ "$wants_labels" == "true" ]]; then
-    ok=0
-    while IFS= read -r line; do
-      if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
-      name=$(jq -r .name <<<"$line")
-      if ! gh label create "$name" \
-        --repo "$repo" \
-        --color "$(jq -r .color <<<"$line")" \
-        --description "$(jq -r '.description // ""' <<<"$line")" \
-        --force >/dev/null; then
-        echo "::error::$repo: creating label '$name' failed"
-        ok=1
-      fi
-    done <"$product/labels.jsonl"
-    if (( ok != 0 )); then
-      return 1
+  ok=0
+  while IFS= read -r line; do
+    if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
+    name=$(jq -r .name <<<"$line")
+    if ! gh label create "$name" \
+      --repo "$repo" \
+      --color "$(jq -r .color <<<"$line")" \
+      --description "$(jq -r '.description // ""' <<<"$line")" \
+      --force >/dev/null; then
+      echo "::error::$repo: creating label '$name' failed"
+      ok=1
     fi
-    echo "Labels applied to $repo"
+  done <"$product/labels.jsonl"
+  if (( ok != 0 )); then
+    return 1
   fi
+  echo "Labels applied to $repo"
 }
 
 [[ -d "$product/templates" ]] || {
@@ -178,20 +170,20 @@ sync_repo() {
   exit 1
 }
 
-while IFS= read -r line; do
-  if [[ -z "${line//[[:space:]]/}" ]]; then continue; fi
-  if ! repo=$(jq -er '.repo' <<<"$line"); then
-    echo "::error::$name/consumers.jsonl has an entry without a string .repo: $line"
-    failed=1
-    continue
-  fi
+if ! repos=$(jq -r 'if type == "array" and all(type == "string") then .[] else error("expected a JSON array of repo strings") end' "$registry"); then
+  echo "::error::$name/consumers.json is not a JSON array of repo strings"
+  exit 1
+fi
+
+while IFS= read -r repo; do
+  [[ -n "$repo" ]] || continue
 
   echo "::group::$repo ($name)"
-  if ! sync_repo "$repo" "$product" "$(jq -c '.skip // []' <<<"$line")" "$(jq -r '.labels // true' <<<"$line")" "$(jq -c '.remove // []' <<<"$line")" "$(jq -c '.types // []' <<<"$line")"; then
+  if ! sync_repo "$repo" "$product"; then
     echo "::error::$repo did not finish syncing"
     failed=1
   fi
   echo "::endgroup::"
-done <"$registry"
+done <<<"$repos"
 
 exit "$failed"

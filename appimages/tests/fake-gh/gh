@@ -113,7 +113,8 @@ if [[ $method == GET && $path == */contents/* ]]; then
   file="$state/branches/$branch/$rel"
   if [[ -f $file ]]; then
     sha=$(blob_sha <"$file")
-    emit "$(jq -n -c --arg sha "$sha" '{sha: $sha}')" "$filter"
+    content=$(base64 -w0 <"$file")
+    emit "$(jq -n -c --arg sha "$sha" --arg content "$content" '{sha: $sha, content: $content}')" "$filter"
     exit 0
   fi
   echo "gh: Not Found (HTTP 404)" >&2

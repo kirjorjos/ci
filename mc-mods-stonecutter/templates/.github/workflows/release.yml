@@ -864,18 +864,12 @@ jobs:
             END { for (i = 1; i <= n; i++) print buf[i] }
           ' CHANGELOG.md | sed -e '/./,$!d' | tac | sed -e '/./,$!d' | tac > /tmp/release-notes.md
 
-          content=""
-          for product in appimages mc-mods-stonecutter; do
-            content+=$(gh api "repos/kirjorjos/ci/contents/$product/consumers.jsonl" \
-              --jq .content | tr -d '\n' | base64 -d)$'\n'
-          done
           mapfile -t TARGETS < <(
-            jq -r --arg repo "$REPO" \
-              'select(.repo == $repo) | .types[]? | select(startswith("release/")) | split("/")[1]' \
-              <<<"$content"
+            jq -r '.types[]? | select(startswith("release/")) | split("/")[1]' \
+              .github/metadata.json
           )
           if (( ${#TARGETS[@]} == 0 )); then
-            echo "::error::$REPO lists no release/* type in kirjorjos/ci"
+            echo "::error::$REPO lists no release/* type in .github/metadata.json"
             exit 1
           fi
 

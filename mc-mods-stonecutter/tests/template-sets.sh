@@ -6,7 +6,7 @@ root=$(dirname "$here")
 name=$(basename "$root")
 source "$root/scripts/template-set.sh"
 
-registry="$root/consumers.jsonl"
+registry="$root/consumers.json"
 expected="$here/template-sets.csv"
 update=0
 [[ "${1:-}" == --update ]] && update=1
@@ -26,23 +26,35 @@ computed=$(mktemp)
 trap 'rm -f "$computed"' EXIT
 : > "$computed"
 
-while IFS= read -r line; do
-  [[ -z "${line//[[:space:]]/}" ]] && continue
-  if ! repo=$(jq -er '.repo' <<<"$line"); then
-    echo "::error::$name/consumers.jsonl has an entry without a repo"
-    failed=1
-    continue
-  fi
+metadata_url() {
+  printf 'https://raw.githubusercontent.com/%s/HEAD/.github/metadata.json' "$1"
+}
+
+if ! repos=$(jq -r 'if type == "array" and all(type == "string") then .[] else error("expected a JSON array of repo strings") end' "$registry"); then
+  echo "::error::$name/consumers.json is not a JSON array of repo strings"
+  exit 1
+fi
+
+while IFS= read -r repo; do
+  [[ -n "$repo" ]] || continue
   templates="$root/templates"
   if [[ ! -d $templates ]]; then
     echo "::error::$name has no templates directory"
     failed=1
     continue
   fi
-  skip=$(jq -c '.skip // []' <<<"$line")
-  types=$(jq -c '.types // []' <<<"$line")
+  if ! metadata=$(curl -fsSL --max-time 30 "$(metadata_url "$repo")" 2>/dev/null); then
+    echo "::error::$repo: could not read .github/metadata.json; consumers declare their types there"
+    failed=1
+    continue
+  fi
+  if ! types=$(jq -c '.types // [] | if type == "array" then . else error("types must be an array") end' <<<"$metadata"); then
+    echo "::error::$repo: .github/metadata.json has no valid types array"
+    failed=1
+    continue
+  fi
 
-  if ! selection=$(template_selection "$table" "$templates" "$skip" "$types"); then
+  if ! selection=$(template_selection "$table" "$templates" "$types"); then
     echo "::error::$repo: selecting templates failed"
     failed=1
     continue
@@ -50,7 +62,7 @@ while IFS= read -r line; do
   set=$(awk -F'\t' '$1 == "keep" {print $2}' <<<"$selection" | LC_ALL=C sort)
   [[ -n "$set" ]] || set='(none)'
   { printf '%s' "$repo"; printf ',%s' $set; printf '\n'; } >> "$computed"
-done < "$registry"
+done <<<"$repos"
 
 LC_ALL=C sort -o "$computed" "$computed"
 

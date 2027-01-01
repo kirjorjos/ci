@@ -528,22 +528,21 @@ products_root() {
   cd "$here/../.." && pwd
 }
 
-consumers_jsonl() {
+consumers_list() {
   local root path
   root=$(products_root)
   while IFS= read -r path; do
     [[ -n $path ]] || continue
-    jq -c 'select(.repo != null)' "$path"
-  done < <(find "$root" -mindepth 2 -maxdepth 2 -name consumers.jsonl | LC_ALL=C sort)
+    jq -r 'if type == "array" and all(type == "string") then .[] else error("expected a JSON array of repo strings") end' "$path"
+  done < <(find "$root" -mindepth 2 -maxdepth 2 -name consumers.json | LC_ALL=C sort)
 }
 
 consumer_types() {
-  local repo=$1 entry
-  entry=$(consumers_jsonl | jq -c --arg repo "$repo" 'select(.repo == $repo)' | head -1)
-  if [[ -z $entry ]]; then
+  local repo=$1 metadata
+  if ! metadata=$(gh_raw "repos/$repo/contents/.github/metadata.json" 2>/dev/null); then
     return 1
   fi
-  jq -c 'if has("types") then (.types // []) else null end' <<<"$entry"
+  jq -c 'if has("types") then (.types // []) else null end' <<<"$metadata"
 }
 
 step_summary() {
@@ -622,7 +621,7 @@ main() {
       while IFS= read -r line; do
         [[ -n $line ]] || continue
         repos+=("$line")
-      done < <(consumers_jsonl | jq -r '.repo')
+      done < <(consumers_list)
     fi
     local name
     for name in "${repos[@]}"; do

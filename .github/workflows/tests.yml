@@ -87,6 +87,7 @@ jobs:
         run: |-
           set -euo pipefail
           bash mc-mods-stonecutter/tests/slot-supersede.sh
+          bash mc-mods-stonecutter/tests/slot-chore.sh
           bash mc-mods-stonecutter/tests/gradle-retries.sh
 
       - name: Match every reported check name a ruleset can require

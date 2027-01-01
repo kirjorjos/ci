@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 
 template_selection() {
-  local table="$1" dir="$2" skip="$3" types="$4"
+  local table="$1" dir="$2" types="$3"
   local file rel owners
   while IFS= read -r file; do
     rel="${file#"$dir"/}"
-    if jq -e --arg path "$rel" 'index($path) != null' <<<"$skip" >/dev/null; then
-      printf 'drop\t%s\t%s\n' "$rel" registry
-      continue
-    fi
-
     owners=$(jq -r --arg rel "$rel" \
       'if has($rel) then (.[$rel] | join(" ")) else "any" end' <<<"$table") || return 1
     case "$owners" in

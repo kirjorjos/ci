@@ -23,21 +23,24 @@ case "$MODE" in
   take | take-chore)
     kind=pr
     [[ "$MODE" == "take-chore" ]] && kind=chore
-    args=(
-      take --kind "$kind" --pr "${PR:-}" --sha "${SHA:?}" --target "${TARGET:-}"
-      --compare "${COMPARE:-}" --fork "${FORK:-false}" --head-repo "${HEAD_REPO:-}"
-      --minutes "${MINUTES:-90}"
-    )
+    args=(take --kind "$kind" --sha "${SHA:?}" --fork "${FORK:-false}" --minutes "${MINUTES:-90}")
+    [[ -n "${PR:-}" ]] && args+=(--pr "$PR")
+    [[ -n "${TARGET:-}" ]] && args+=(--target "$TARGET")
+    [[ -n "${COMPARE:-}" ]] && args+=(--compare "$COMPARE")
+    [[ -n "${HEAD_REPO:-}" ]] && args+=(--head-repo "$HEAD_REPO")
     ;;
   release)
-    args=(release --pr "${PR:-}" --sha "${SHA:?}" --target "${TARGET:-}")
+    args=(release --sha "${SHA:?}")
+    [[ -n "${PR:-}" ]] && args+=(--pr "$PR")
+    [[ -n "${TARGET:-}" ]] && args+=(--target "$TARGET")
     ;;
   status)
     args=(status)
     [[ -n "$mc" ]] && args+=(--mc "$mc")
     ;;
   hold)
-    args=(hold --mc "${mc:?}" --pr "${PR:-}")
+    args=(hold --mc "${mc:?}")
+    [[ -n "${PR:-}" ]] && args+=(--pr "$PR")
     ;;
   free)
     args=(free --mc "${mc:?}")

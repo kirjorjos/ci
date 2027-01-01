@@ -9,7 +9,7 @@ Shared check types, actions and GitHub housekeeping for my projects, plus the wo
 | `mc-mods-stonecutter/` | Minecraft mod repos built as one Stonecutter tree |
 | `appimages/` | public forks of an upstream AppImage project carrying custom commits |
 
-A repo opts in via one product's `consumers.jsonl`. Each product is self-contained (templates, types, labels, consumer list, sync script and tests).
+A repo opts in via one product's `consumers.json`. Each product is self-contained (templates, types, labels, consumer list, sync script and tests).
 
 ## What a consumer gets
 
@@ -17,11 +17,11 @@ Templates, labels and actions. Templates land at the same relative path and are 
 
 ## Consumer config
 
-`.github/metadata.json` is the only config shared workflows read: `loaders`, `build.jdk`, `build.checkTask`, `release`, `setup`. Only `loaders` is required.
+`.github/metadata.json` is the only config shared workflows read: `loaders`, `types`, `build.jdk`, `build.checkTask`, `release`, `setup`. `types` names the check types shared workflows run and sync installs templates for; `loaders` is required by the check workflows.
 
 ## Registry
 
-`<product>/consumers.jsonl` lists repos (`repo`, `types`, optional `skip`/`remove`). `<product>/templates.jsonl` maps each template to the types that own it. Sync targets every version line.
+`<product>/consumers.json` is a JSON array of repo names. Each consumer declares its check `types` in its own `.github/metadata.json`; sync reads them from the consumer's default branch. `<product>/templates.jsonl` maps each template to the types that own it. Sync targets every version line.
 
 ## Check types
 
@@ -37,7 +37,7 @@ Labels: `unaddressed` (opened) -> `fixed-in-dev` (merged to development) -> `res
 
 ## Adding a type
 
-Add the action, the `type-<type>.yml` workflow, a dispatch job, and list it in `consumers.jsonl`.
+Add the action, the `type-<type>.yml` workflow, a dispatch job, and list the type under `types` in each consumer's `.github/metadata.json`.
 
 ## Single tree (`mc-mods-stonecutter/`)
 

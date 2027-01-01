@@ -552,7 +552,11 @@ release() {
   local mc=$1 pr=$2 sha=$3
   line_update "$mc" release_decide "$pr" "$sha" || return 1
   put_check "$sha" completed success released "$mc slot released"
-  log "$mc: released by PR #$pr"
+  if [[ -n $pr ]]; then
+    log "$mc: released by PR #$pr"
+  else
+    log "$mc: released the chore slot for ${sha:0:7}"
+  fi
   reconcile "$mc"
 }
 
@@ -566,15 +570,22 @@ take() {
   while true; do
     reconcile "$mc" || return 1
     if holds "$mc" "$pr" "$sha"; then
-      put_check "$sha" in_progress "" running "the $mc slot is running this pull request."
-      log "$mc: PR #$pr now holds the slot"
+      if [[ -n $pr ]]; then
+        put_check "$sha" in_progress "" running "the $mc slot is running this pull request."
+        log "$mc: PR #$pr now holds the slot"
+      else
+        put_check "$sha" in_progress "" running "the $mc slot is running this chore."
+        log "$mc: chore ${sha:0:7} now holds the slot"
+      fi
       return 0
     fi
     line_read "$mc"
     local queue position holder kind_of
     queue=$(ordered_entries "$LINE_STATE" "$(now)")
-    position=$(jq -r --arg pr "$pr" '
-      to_entries | map(select(((.value.pr // "") | tostring) == $pr)) |
+    position=$(jq -r --arg pr "$pr" --arg sha "$sha" '
+      to_entries | map(select(
+        if $pr != "" then ((.value.pr // "") | tostring) == $pr
+        else ((.value.pr // "") == "") and (.value.sha // "") == $sha end)) |
       if length > 0 then (.[0].key + 1 | tostring) else "" end' <<<"$queue")
     if [[ -z $position ]]; then
       enqueue "$kind" "$mc" "$spec" || return 1
@@ -587,7 +598,11 @@ take() {
       log "$mc: waiting (not in the queue); slot held by ${kind_of:-nobody}"
     fi
     if (( $(date +%s) >= deadline )); then
-      warn "$mc: PR #$pr was still queued after $minutes minutes"
+      if [[ -n $pr ]]; then
+        warn "$mc: PR #$pr was still queued after $minutes minutes"
+      else
+        warn "$mc: chore ${sha:0:7} was still queued after $minutes minutes"
+      fi
       return 1
     fi
     sleep 20
@@ -745,7 +760,9 @@ main() {
         pr | chore | release) ;;
         *) echo "invalid choice: '$kind' (choose from 'chore', 'pr', 'release')" >&2; return 2 ;;
       esac
-      [[ -n $pr ]] || { echo "the following arguments are required: --pr" >&2; return 2; }
+      if [[ $kind == pr ]]; then
+        [[ -n $pr ]] || { echo "the following arguments are required: --pr" >&2; return 2; }
+      fi
       [[ -n $sha ]] || { echo "the following arguments are required: --sha" >&2; return 2; }
       if [[ -z $mc ]]; then
         mc=$(line_of "$target")
@@ -768,7 +785,10 @@ main() {
           *) echo "unknown argument: $1" >&2; return 1 ;;
         esac
       done
-      [[ -n $pr ]] || { echo "the following arguments are required: --pr" >&2; return 2; }
+      if [[ -z $pr && -z $sha ]]; then
+        echo "the following arguments are required: --pr or --sha" >&2
+        return 2
+      fi
       if [[ -z $mc ]]; then
         mc=$(line_of "$target")
       fi
